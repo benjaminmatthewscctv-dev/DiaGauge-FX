@@ -96,7 +96,9 @@ Untested on hardware (nothing in this list has run on the board yet): the SD 12 
   disabled (which is what CMSIS `SCB_DisableDCache` does internally). The firmware never flushes before enabling the cache, and the updater flushes while
   the cache is on and then simply clears the enable bit. If a build ever boots silently (no banner on J1, no green LED, no USB) while the ROM bootloader
   still answers, suspect this first: the boot prints progress letters A to H on J1, and `bl_session.py` shows six seconds of boot output after its jump.
-- The green LED on PD5 is active-low.
+- The green LED on PD5 is active-low; it lights at boot as the "firmware running" indicator.
+- **Standalone verified 2026-09-18 late**: with nothing on J1 (Nano bridge removed), the gauge boots on its own, enumerates on USB-C within a few
+  seconds, and takes self-updates. The bridge is only needed for the J1 recovery route.
 - Front-button wiggle for the touch hunt: `Wc<idx>[secs]` toggles one output candidate 1 s high / 1 s low (PA4 and PC6 refused).
 
 ## Incident log
