@@ -1,3 +1,4 @@
 fw/.pio/
 __pycache__/
 *.pyc
+tools/uart_bridge/build/
