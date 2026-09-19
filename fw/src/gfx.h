@@ -20,6 +20,7 @@
 
 void gfx_init(void);
 void gfx_set_target(uint32_t fb_addr);   // draw into another buffer (default: the visible one at SDRAM_BASE)
+void gfx_set_nomaint(int on);            // skip cache maintenance after DMA2D blits (video strips)
 void gfx_fill(int x, int y, int w, int h, uint32_t c);
 void gfx_clear(uint32_t c);
 void gfx_rect(int x, int y, int w, int h, uint32_t c);

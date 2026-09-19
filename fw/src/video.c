@@ -28,21 +28,49 @@ static uint8_t *raster_dst;
 static volatile int info_ok, too_big, had_error;
 static const uint8_t *in_base; static uint32_t in_total;
 static uint32_t frames = 0, fps10 = 0, fps_t0 = 0, fps_n = 0;
-static char status[80] = "idle";
+static char status[120] = "idle";
 
 static int use_dma2d = 0;   // the F769 DMA2D refused the YCbCr mode (falls back anyway); y1 re-enables the attempt
 static uint32_t mcu_bytes = 0;
 void video_set_dma2d(int on) { use_dma2d = on; }
+void video_set_fast(int on);
 
 // Strip pipeline (keeps the SDRAM free for the LTDC): the codec delivers one MCU row at a time into internal RAM,
 // jpeg_utils converts it into a 16-line strip in internal RAM, DMA2D bursts the strip into the framebuffer.
 #define ROW_BYTES 19200u                                   // one MCU row of an 800-wide 4:2:0 (50 x 384) or 4:4:4 (100 x 192) image
-static uint8_t mcu_row[ROW_BYTES] __attribute__((aligned(4)));
+static uint8_t mcu_rows[2][ROW_BYTES] __attribute__((aligned(16)));   // DMA fills one while the CPU converts the other
+#define mcu_row (mcu_rows[0])
 static uint8_t strip[LCD_W * 16 * 3] __attribute__((aligned(4)));
 static int strip_mode = 0, strip_lines = 16, strip_y = 0;
 
-// ---- HAL JPEG callbacks (polling mode)
-void HAL_JPEG_MspInit(JPEG_HandleTypeDef *h) { (void)h; __HAL_RCC_JPEG_CLK_ENABLE(); }
+// ---- DMA mode: the codec's in/out FIFOs are served by DMA2 streams 3/4 (channel 9); the HAL runs from the JPEG/DMA IRQs
+static DMA_HandleTypeDef hdma_in, hdma_out;
+static int dma_mode = 1;                                    // yD0 falls back to polled decoding
+static volatile uint8_t row_full[2]; static volatile uint32_t row_len[2];
+static volatile int dma_cur = 0, dma_paused = 0, decode_done = 0;
+void video_set_dma(int on) { dma_mode = on; }
+void DMA2_Stream3_IRQHandler(void) { HAL_DMA_IRQHandler(&hdma_in); }
+void DMA2_Stream4_IRQHandler(void) { HAL_DMA_IRQHandler(&hdma_out); }
+void JPEG_IRQHandler(void) { HAL_JPEG_IRQHandler(&hjpeg); }
+
+// ---- HAL JPEG callbacks
+void HAL_JPEG_MspInit(JPEG_HandleTypeDef *h) {
+  __HAL_RCC_JPEG_CLK_ENABLE(); __HAL_RCC_DMA2_CLK_ENABLE();
+  hdma_in.Instance = DMA2_Stream3; hdma_in.Init.Channel = DMA_CHANNEL_9; hdma_in.Init.Direction = DMA_MEMORY_TO_PERIPH;
+  hdma_in.Init.PeriphInc = DMA_PINC_DISABLE; hdma_in.Init.MemInc = DMA_MINC_ENABLE; hdma_in.Init.PeriphDataAlignment = DMA_PDATAALIGN_WORD;
+  hdma_in.Init.MemDataAlignment = DMA_MDATAALIGN_WORD; hdma_in.Init.Mode = DMA_NORMAL; hdma_in.Init.Priority = DMA_PRIORITY_HIGH;
+  hdma_in.Init.FIFOMode = DMA_FIFOMODE_ENABLE; hdma_in.Init.FIFOThreshold = DMA_FIFO_THRESHOLD_FULL; hdma_in.Init.MemBurst = DMA_MBURST_INC4; hdma_in.Init.PeriphBurst = DMA_PBURST_INC4;
+  HAL_DMA_DeInit(&hdma_in); HAL_DMA_Init(&hdma_in); __HAL_LINKDMA(h, hdmain, hdma_in);
+  hdma_out.Instance = DMA2_Stream4; hdma_out.Init.Channel = DMA_CHANNEL_9; hdma_out.Init.Direction = DMA_PERIPH_TO_MEMORY;
+  hdma_out.Init.PeriphInc = DMA_PINC_DISABLE; hdma_out.Init.MemInc = DMA_MINC_ENABLE; hdma_out.Init.PeriphDataAlignment = DMA_PDATAALIGN_WORD;
+  hdma_out.Init.MemDataAlignment = DMA_MDATAALIGN_WORD; hdma_out.Init.Mode = DMA_NORMAL; hdma_out.Init.Priority = DMA_PRIORITY_VERY_HIGH;
+  hdma_out.Init.FIFOMode = DMA_FIFOMODE_ENABLE; hdma_out.Init.FIFOThreshold = DMA_FIFO_THRESHOLD_FULL; hdma_out.Init.MemBurst = DMA_MBURST_INC4; hdma_out.Init.PeriphBurst = DMA_PBURST_INC4;
+  HAL_DMA_DeInit(&hdma_out); HAL_DMA_Init(&hdma_out); __HAL_LINKDMA(h, hdmaout, hdma_out);
+  HAL_NVIC_SetPriority(DMA2_Stream3_IRQn, 3, 0); HAL_NVIC_EnableIRQ(DMA2_Stream3_IRQn);
+  HAL_NVIC_SetPriority(DMA2_Stream4_IRQn, 3, 0); HAL_NVIC_EnableIRQ(DMA2_Stream4_IRQn);
+  HAL_NVIC_SetPriority(JPEG_IRQn, 4, 0); HAL_NVIC_EnableIRQ(JPEG_IRQn);
+}
+void HAL_JPEG_DecodeCpltCallback(JPEG_HandleTypeDef *h) { (void)h; decode_done = 1; }
 void HAL_JPEG_InfoReadyCallback(JPEG_HandleTypeDef *h, JPEG_ConfTypeDef *i) {
   info = *i; info_ok = 1;
   if (i->ImageWidth > LCD_W || i->ImageHeight > LCD_H || i->ImageWidth == 0 || i->ImageHeight == 0) { too_big = 1; HAL_JPEG_Abort(h); return; }
@@ -58,11 +86,55 @@ void HAL_JPEG_GetDataCallback(JPEG_HandleTypeDef *h, uint32_t consumed) {
   if (done < in_total) HAL_JPEG_ConfigInputBuffer(h, (uint8_t *)in_base + done, in_total - done);
 }
 
-void HAL_JPEG_DataReadyCallback(JPEG_HandleTypeDef *h, uint8_t *p, uint32_t n) {
+// Fast 4:2:0 converter for one MCU row of an 800-wide image: each chroma sample serves a 2x2 pixel block, the colour
+// terms are computed once per sample, results are saturated with USAT and written as whole words (4 pixels = 3 words).
+// Codec MCU layout: Y tiles 0..3 (top-left, top-right, bottom-left, bottom-right, 64 bytes each), then Cb (64), then Cr (64).
+static inline uint32_t pk4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return a | (b << 8) | (c << 16) | (d << 24); }
+static void fast420_row(const uint8_t *row, uint8_t *dst, uint32_t mcus) {
+  for (uint32_t m = 0; m < mcus; m++, row += 384) {
+    const uint8_t *cb = row + 256, *cr = row + 320;
+    for (int y = 0; y < 16; y += 2) {
+      const uint8_t *yl = row + ((y >> 3) * 128) + ((y & 7) * 8);          // left tile, this line; right tile is +64
+      const uint8_t *cbr = cb + (y >> 1) * 8, *crr = cr + (y >> 1) * 8;
+      uint32_t *w0 = (uint32_t *)(dst + ((uint32_t)y * LCD_W + m * 16) * 3);
+      uint32_t *w1 = (uint32_t *)((uint8_t *)w0 + LCD_W * 3);
+      for (int x = 0; x < 16; x += 4) {
+        const uint8_t *ya = yl + (x < 8 ? x : 64 + x - 8), *yb = ya + 8;
+        int c = x >> 1;
+        int cb0 = cbr[c] - 128, cr0 = crr[c] - 128, cb1 = cbr[c + 1] - 128, cr1 = crr[c + 1] - 128;
+        int r0 = (91881 * cr0) >> 16, g0 = -((22554 * cb0 + 46802 * cr0) >> 16), b0 = (116130 * cb0) >> 16;
+        int r1 = (91881 * cr1) >> 16, g1 = -((22554 * cb1 + 46802 * cr1) >> 16), b1 = (116130 * cb1) >> 16;
+        #define PX(Y, rr, gg, bb, R, G, B) R = __USAT((int)(Y) + (rr), 8); G = __USAT((int)(Y) + (gg), 8); B = __USAT((int)(Y) + (bb), 8)
+        uint32_t R, G, B, R2, G2, B2, R3, G3, B3, R4, G4, B4;
+        PX(ya[0], r0, g0, b0, R, G, B); PX(ya[1], r0, g0, b0, R2, G2, B2); PX(ya[2], r1, g1, b1, R3, G3, B3); PX(ya[3], r1, g1, b1, R4, G4, B4);
+        w0[0] = pk4(B, G, R, B2); w0[1] = pk4(G2, R2, B3, G3); w0[2] = pk4(R3, B4, G4, R4); w0 += 3;
+        PX(yb[0], r0, g0, b0, R, G, B); PX(yb[1], r0, g0, b0, R2, G2, B2); PX(yb[2], r1, g1, b1, R3, G3, B3); PX(yb[3], r1, g1, b1, R4, G4, B4);
+        w1[0] = pk4(B, G, R, B2); w1[1] = pk4(G2, R2, B3, G3); w1[2] = pk4(R3, B4, G4, R4); w1 += 3;
+        #undef PX
+      }
+    }
+  }
+}
+static int fast_path = 1;
+void video_set_fast(int on) { fast_path = on; }
+
+static uint32_t cyc_conv = 0, cyc_blit = 0;   // DWT cycle counts spent converting per frame
+
+// Convert one delivered MCU row (from either decode mode) into the frame
+static void process_row(uint8_t *p, uint32_t n) {
   uint32_t converted = 0;
-  if (use_dma2d && p == MCU_BUF) mcu_bytes = n;                     // (legacy whole-frame path)
-  else if (convert && raster_dst && !too_big) {
-    if (strip_mode) {
+  uint32_t c0 = DWT->CYCCNT;
+  if (!(convert && raster_dst && !too_big)) return;
+  {
+    if (strip_mode && fast_path && info.ChromaSubsampling == JPEG_420_SUBSAMPLING) {
+      uint32_t mcus = n / 384;
+      fast420_row(p, strip, mcus);
+      uint32_t c1 = DWT->CYCCNT; cyc_conv += c1 - c0;
+      int lines = (int)(mcus / (LCD_W / 16)) * 16; if (lines > (int)(info.ImageHeight - strip_y)) lines = (int)(info.ImageHeight - strip_y);
+      if (lines > 0) { gfx_set_target((uint32_t)raster_dst); gfx_set_nomaint(1); gfx_blit_bgr(0, strip_y, LCD_W, lines, strip, LCD_W); gfx_set_nomaint(0); gfx_set_target(FB0); }
+      cyc_blit += DWT->CYCCNT - c1;
+      strip_y += lines; mcu_index += mcus;
+    } else if (strip_mode) {
       // jpeg_utils addresses the output as image_base + (line * width + x) * 3; offset the base so this row lands in the strip
       uint8_t *fake_base = strip - (uint32_t)strip_y * LCD_W * 3;
       uint32_t mcus = convert(p, fake_base, mcu_index, n, &converted);
@@ -72,7 +144,41 @@ void HAL_JPEG_DataReadyCallback(JPEG_HandleTypeDef *h, uint8_t *p, uint32_t n) {
       strip_y += lines; mcu_index += mcus;
     } else mcu_index += convert(p, raster_dst, mcu_index, n, &converted);
   }
-  HAL_JPEG_ConfigOutputBuffer(h, mcu_row, ROW_BYTES);
+}
+
+// Output buffer full. Polling mode: convert right here. DMA mode (interrupt context): hand the codec the other buffer,
+// or pause it when both are waiting for the main loop.
+void HAL_JPEG_DataReadyCallback(JPEG_HandleTypeDef *h, uint8_t *p, uint32_t n) {
+  if (use_dma2d && p == MCU_BUF) { mcu_bytes = n; HAL_JPEG_ConfigOutputBuffer(h, MCU_BUF, MCU_BUF_SIZE); return; }
+  if (!dma_mode) { process_row(p, n); HAL_JPEG_ConfigOutputBuffer(h, mcu_row, ROW_BYTES); return; }
+  int k = (p == mcu_rows[0]) ? 0 : 1;
+  row_len[k] = n; row_full[k] = 1;
+  int next = k ^ 1;
+  if (!row_full[next]) { dma_cur = next; HAL_JPEG_ConfigOutputBuffer(h, mcu_rows[next], ROW_BYTES); }
+  else { dma_paused = 1; HAL_JPEG_Pause(h, JPEG_PAUSE_RESUME_OUTPUT); }
+}
+
+// Main-context part of the DMA decode: convert rows as they fill, resume the codec when a buffer frees up
+static int dma_decode(const uint8_t *jpg, uint32_t len) {
+  row_full[0] = row_full[1] = 0; dma_cur = 0; dma_paused = 0; decode_done = 0;
+  int proc = 0;
+  if (HAL_JPEG_Decode_DMA(&hjpeg, (uint8_t *)jpg, len & ~3u, mcu_rows[0], ROW_BYTES) != HAL_OK) return -1;
+  uint32_t t0 = HAL_GetTick();
+  for (;;) {
+    if (row_full[proc]) {
+      process_row(mcu_rows[proc], row_len[proc]);
+      __disable_irq();
+      row_full[proc] = 0;
+      int resume = dma_paused; if (resume) { dma_paused = 0; dma_cur = proc; }
+      __enable_irq();
+      if (resume) { HAL_JPEG_ConfigOutputBuffer(&hjpeg, mcu_rows[proc], ROW_BYTES); HAL_JPEG_Resume(&hjpeg, JPEG_PAUSE_RESUME_OUTPUT); }
+      proc ^= 1;
+      continue;
+    }
+    if (decode_done && !row_full[0] && !row_full[1]) return 0;
+    if (had_error || too_big) return -2;
+    if (HAL_GetTick() - t0 > 500) { HAL_JPEG_Abort(&hjpeg); return -3; }
+  }
 }
 
 // F769 DMA2D: YCbCr input (CM = 1011) with chroma subsampling, fed straight from the JPEG codec's MCU output.
@@ -95,6 +201,7 @@ static int dma2d_ycbcr(const uint8_t *mcu, uint32_t w, uint32_t h, uint32_t css,
 void HAL_JPEG_ErrorCallback(JPEG_HandleTypeDef *h) { (void)h; had_error = 1; }
 
 void video_init(void) {
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk; DWT->LAR = 0xC5ACCE55; DWT->CYCCNT = 0; DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;   // cycle counter (M7 needs the LAR unlock)
   hjpeg.Instance = JPEG;
   jpeg_up = HAL_JPEG_Init(&hjpeg) == HAL_OK;
   JPEG_InitColorTables();
@@ -107,9 +214,12 @@ int video_show_jpeg(const uint8_t *jpg, uint32_t len, char *err, size_t n) {
   if (len < 4 || jpg[0] != 0xFF || jpg[1] != 0xD8) { snprintf(err, n, "not a JPEG"); return -2; }
   uint32_t back = front == FB0 ? FB1 : FB0;
   info_ok = too_big = had_error = 0; convert = 0; raster_dst = 0; in_base = jpg; in_total = len; mcu_bytes = 0;
-  uint32_t t0 = HAL_GetTick();
-  HAL_StatusTypeDef st = use_dma2d ? HAL_JPEG_Decode(&hjpeg, (uint8_t *)jpg, len & ~3u, MCU_BUF, MCU_BUF_SIZE, 500)
-                                   : HAL_JPEG_Decode(&hjpeg, (uint8_t *)jpg, len & ~3u, mcu_row, ROW_BYTES, 500);
+  cyc_conv = cyc_blit = 0;
+  uint32_t t0 = HAL_GetTick(), c_start = DWT->CYCCNT;
+  HAL_StatusTypeDef st;
+  if (use_dma2d) st = HAL_JPEG_Decode(&hjpeg, (uint8_t *)jpg, len & ~3u, MCU_BUF, MCU_BUF_SIZE, 500);
+  else if (dma_mode && len <= 262140u) st = dma_decode(jpg, len) == 0 ? HAL_OK : HAL_ERROR;
+  else st = HAL_JPEG_Decode(&hjpeg, (uint8_t *)jpg, len & ~3u, mcu_row, ROW_BYTES, 500);
   if (too_big) { snprintf(err, n, "frame %lux%lu is larger than the panel", (unsigned long)info.ImageWidth, (unsigned long)info.ImageHeight); return -3; }
   if (st != HAL_OK || had_error || !info_ok) { snprintf(err, n, "decode failed (st %d, err 0x%lX)", st, (unsigned long)hjpeg.ErrorCode); HAL_JPEG_Abort(&hjpeg); return -4; }
   const char *path = "cpu";
@@ -129,10 +239,12 @@ int video_show_jpeg(const uint8_t *jpg, uint32_t len, char *err, size_t n) {
   frames++; fps_n++;
   uint32_t now = HAL_GetTick();
   if (now - fps_t0 >= 1000) { fps10 = fps_n * 10000 / (now - fps_t0); fps_n = 0; fps_t0 = now; }
-  if (strip_mode) path = "strip";
-  snprintf(status, sizeof status, "%lux%lu %s %s, %lu ms, %lu.%lu fps", (unsigned long)info.ImageWidth, (unsigned long)info.ImageHeight,
+  if (strip_mode) path = (fast_path && info.ChromaSubsampling == JPEG_420_SUBSAMPLING) ? (dma_mode ? "dma+fast420" : "fast420") : "strip";
+  uint32_t c_total = DWT->CYCCNT - c_start;
+  snprintf(status, sizeof status, "%lux%lu %s %s, %lu ms (conv %lu, blit %lu, rest %lu), %lu.%lu fps", (unsigned long)info.ImageWidth, (unsigned long)info.ImageHeight,
            info.ChromaSubsampling == JPEG_420_SUBSAMPLING ? "4:2:0" : info.ChromaSubsampling == JPEG_422_SUBSAMPLING ? "4:2:2" : "4:4:4", path,
-           (unsigned long)(now - t0), (unsigned long)(fps10 / 10), (unsigned long)(fps10 % 10));
+           (unsigned long)(now - t0), (unsigned long)(cyc_conv / 200000), (unsigned long)(cyc_blit / 200000), (unsigned long)((c_total - cyc_conv - cyc_blit) / 200000),
+           (unsigned long)(fps10 / 10), (unsigned long)(fps10 % 10));
   snprintf(err, n, "%s", status);
   return 0;
 }

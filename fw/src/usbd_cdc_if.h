@@ -5,5 +5,6 @@ extern USBD_CDC_ItfTypeDef USBD_Interface_fops_FS;
 // app-facing helpers
 int  usb_cdc_write(const uint8_t *data, uint32_t len);   // returns bytes queued (0 if busy/not ready)
 int  usb_cdc_read(uint8_t *ch);                          // 1 if a byte was available
+uint32_t usb_cdc_read_block(uint8_t *dst, uint32_t max); // bulk drain for binary modes; returns bytes copied
 int  usb_cdc_ready(void);                                // 1 once the host has opened the port
 #endif

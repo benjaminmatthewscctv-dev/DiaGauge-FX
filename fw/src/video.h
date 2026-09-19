@@ -14,4 +14,6 @@ void     video_leave(void);                                                     
 uint32_t video_frames(void);
 uint32_t video_fps10(void);                                                        // frames per second x 10
 const char *video_status(void);
-void     video_set_dma2d(int on);                                                  // hardware YCbCr->RGB (default) or CPU
+void     video_set_dma2d(int on);                                                  // (experimental, off) DMA2D YCbCr input
+void     video_set_fast(int on);                                                   // fast 4:2:0 converter (default) or jpeg_utils
+void     video_set_dma(int on);                                                    // DMA-fed codec with double-buffered rows (default) or polled

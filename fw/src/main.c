@@ -413,7 +413,10 @@ static void apc_handler(const char *cmd) {
       say("done, pin released (input, pull-up)\r\n");
     } else say("W<PB6|PB7|PB8|PB9|PH4|PH5|PB10|PB11|PC2|PC0|PC1|PC3|PD4> or Wc<idx>\r\n");
   } break;
-  case 'y': video_set_dma2d(*a != '0'); snprintf(line, sizeof line, "video colour conversion: %s\r\n", *a != '0' ? "DMA2D hardware" : "CPU (jpeg_utils)"); say(line); break;
+  case 'y': if (*a == 'f') { video_set_fast(a[1] != '0'); snprintf(line, sizeof line, "video 4:2:0 converter: %s\r\n", a[1] != '0' ? "fast" : "jpeg_utils"); }
+            else if (*a == 'D') { video_set_dma(a[1] != '0'); snprintf(line, sizeof line, "video decode: %s\r\n", a[1] != '0' ? "DMA" : "polled"); }
+            else { video_set_dma2d(*a != '0'); snprintf(line, sizeof line, "video colour conversion: %s\r\n", *a != '0' ? "DMA2D attempt" : "CPU"); }
+            say(line); break;
   default: snprintf(line, sizeof line, "apc '%s' ignored (? for help)\r\n", cmd); say(line); break;
   }
 }
@@ -516,6 +519,9 @@ int main(void) {
     if (frame_pending) {   // JPEG frame bytes -> decode + flip -> one-byte ack
       uint8_t ch;
       uint32_t got = 0;
+      if (rx_tail == rx_head) {                      // nothing on J1: drain the USB ring in bulk
+        uint32_t nb = usb_cdc_read_block(FRAME_BUF + frame_fill, frame_pending); frame_fill += nb; frame_pending -= nb; got += nb;
+      }
       while (frame_pending && getkey(&ch)) { FRAME_BUF[frame_fill++] = ch; frame_pending--; got++; }
       if (got) xfer_last_rx = HAL_GetTick();          // only fresh bytes restart the timeout (a cut stream must not hang here)
       if (frame_pending == 0) { char e[96]; if (video_show_jpeg(FRAME_BUF, frame_len, e, sizeof e) == 0) reply_src("."); else { reply_src("!"); reply_src(e); reply_src("\n"); } }

@@ -10,6 +10,8 @@ static volatile uint8_t *FB = (volatile uint8_t *)SDRAM_BASE;   // current drawi
 static DMA2D_HandleTypeDef hdma2d;
 static int dma2d_ok = 0;
 void gfx_set_target(uint32_t fb_addr) { FB = (volatile uint8_t *)fb_addr; }
+static int nomaint = 0;
+void gfx_set_nomaint(int on) { nomaint = on; }   // skip cache maintenance after DMA2D (video strips: uncached source, unread destination)
 
 void gfx_init(void) {
   __HAL_RCC_DMA2D_CLK_ENABLE();
@@ -95,7 +97,7 @@ void gfx_blit_bgr(int x, int y, int w, int h, const uint8_t *bgr, int src_stride
     hdma2d.LayerCfg[1].InputColorMode = DMA2D_INPUT_RGB888; hdma2d.LayerCfg[1].InputOffset = (uint32_t)(src_stride_px - w);
     hdma2d.LayerCfg[1].AlphaMode = DMA2D_NO_MODIF_ALPHA; hdma2d.LayerCfg[1].InputAlpha = 0xFF;
     HAL_DMA2D_Init(&hdma2d); HAL_DMA2D_ConfigLayer(&hdma2d, 1);
-    if (HAL_DMA2D_Start(&hdma2d, (uint32_t)src, (uint32_t)FB + ((uint32_t)y * LCD_W + x) * 3, (uint32_t)w, (uint32_t)h) == HAL_OK) { HAL_DMA2D_PollForTransfer(&hdma2d, 500); SCB_CleanInvalidateDCache(); return; }
+    if (HAL_DMA2D_Start(&hdma2d, (uint32_t)src, (uint32_t)FB + ((uint32_t)y * LCD_W + x) * 3, (uint32_t)w, (uint32_t)h) == HAL_OK) { HAL_DMA2D_PollForTransfer(&hdma2d, 500); if (!nomaint) SCB_CleanInvalidateDCache(); return; }
   }
   for (int yy = 0; yy < h; yy++) memcpy((void *)(FB + (((uint32_t)y + yy) * LCD_W + x) * 3), src + (uint32_t)yy * src_stride_px * 3, (size_t)w * 3);
 }

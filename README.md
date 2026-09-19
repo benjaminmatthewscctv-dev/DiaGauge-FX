@@ -85,11 +85,13 @@ Untested on hardware (nothing in this list has run on the board yet): the SD 12 
   unlock keys when the flash is already unlocked (as the ROM bootloader's GO leaves it) bus-faults, so check the LOCK bit first; every helper the
   programmer calls must be inlined; and each word written to flash needs a `__DSB()` or the next word is issued while the previous is still
   programming (only the first two words landed). The programmer's own code in sector 5 only changes with a J1 flash.
-- **Video and second monitor**: `deck.py stream screen` mirrors the PC screen (about 10 fps), `deck.py stream clip.mp4` plays any video the PC can
-  decode, `deck.py convert clip.mp4 clip.avi` makes an 800x480 MJPEG AVI that plays from the card with `deck.py play /videos/clip.avi` (hold MAIN to
-  stop). Frames are baseline JPEG decoded by the F769's hardware codec; colour conversion is CPU (ST jpeg_utils, the F769's DMA2D has no YCbCr input)
-  in a strip pipeline through internal RAM so the SDRAM stays free for the LTDC. The `S` stats line reports LTDC FIFO underruns: any non-zero count
-  shows up as horizontal shake on the panel.
+- **Video and second monitor**: `deck.py stream screen` mirrors the PC screen, `deck.py stream clip.mp4` plays any video the PC can decode,
+  `deck.py convert clip.mp4 clip.avi` makes an 800x480 MJPEG AVI that plays from the card with `deck.py play /videos/clip.avi` (hold MAIN to stop).
+  Pipeline: baseline JPEG frames, decoded by the F769's hardware codec fed by DMA into two row buffers in internal RAM, a hand-written 4:2:0 to RGB
+  converter (the F769's DMA2D has no YCbCr input), 16-line strips copied into the back framebuffer by DMA2D, page flip at vertical blank. Gauge cost
+  about 42 ms per 800x480 frame (24 fps ceiling); USB delivers about 485 KB/s, so frame size decides: video content (20-25 KB frames) streams at
+  24 fps, a text-heavy desktop (45 KB frames) at 10 fps; `--q` trades quality for bytes. The `S` stats line reports LTDC FIFO underruns (non-zero
+  shows as horizontal shake) and `p` prints a per-frame time breakdown.
 - **Caches** are on (I-cache, D-cache with the SDRAM window write-through). Static RAM use must stay below the 128 KB DTCM: a build with 164 KB crashed
   at boot for reasons not yet understood, so the serial and USB rings are 16 KB each.
 - **Chip quirk (appeared late on 2026-09-18)**: this particular MCU hangs on a set/way clean-and-invalidate of the data cache issued while that cache is

@@ -2,12 +2,12 @@
 // blocking-with-timeout writer.
 #include "usbd_cdc_if.h"
 
-#define APP_RX_SIZE 16384   // keeps all static data inside the 128 KB DTCM; 64 KB here crashed at boot (unexplained)
+#define APP_RX_SIZE (256u * 1024u)   // in SDRAM: a whole video frame (or more) can arrive while the previous one decodes
 #define APP_TX_SIZE 2048
 
 static uint8_t rx_ep_buf[CDC_DATA_FS_MAX_PACKET_SIZE];
 static uint8_t tx_buf[APP_TX_SIZE];
-static volatile uint8_t rx_ring[APP_RX_SIZE];
+#define rx_ring ((volatile uint8_t *)(0xC0000000u + 26u * 1024u * 1024u))   // SDRAM +26 MB (CPU-only access, cache-coherent)
 static volatile uint32_t rx_head = 0, rx_tail = 0;
 static volatile int port_open = 0, rx_armed = 0;
 
@@ -52,10 +52,11 @@ static int8_t CDC_Control(uint8_t cmd, uint8_t *pbuf, uint16_t length) {
 
 static int8_t CDC_Receive(uint8_t *buf, uint32_t *len) {
   uint32_t n = *len;
-  for (uint32_t i = 0; i < n; i++) {
-    uint32_t next = (rx_head + 1) % APP_RX_SIZE;
-    if (next != rx_tail) { rx_ring[rx_head] = buf[i]; rx_head = next; }
-  }
+  uint32_t free = rx_free(); if (n > free) n = free;                 // (never happens: the endpoint is only armed with room for it)
+  uint32_t head = rx_head, first = APP_RX_SIZE - head; if (first > n) first = n;
+  memcpy((void *)(rx_ring + head), buf, first);                      // block copies: far fewer SDRAM transactions than byte writes
+  if (n > first) memcpy((void *)rx_ring, buf + first, n - first);
+  rx_head = (head + n) % APP_RX_SIZE;
   rx_armed = 0;
   rx_arm();                         // stays un-armed (host NAKed) while the ring is nearly full
   return USBD_OK;
@@ -66,6 +67,19 @@ int usb_cdc_read(uint8_t *ch) {
   *ch = rx_ring[rx_tail]; rx_tail = (rx_tail + 1) % APP_RX_SIZE;
   if (!rx_armed) { __disable_irq(); rx_arm(); __enable_irq(); }   // space freed: let the host continue
   return 1;
+}
+
+// Bulk drain for the binary modes (frames, uploads, firmware): copies up to max bytes, returns how many
+uint32_t usb_cdc_read_block(uint8_t *dst, uint32_t max) {
+  uint32_t head = rx_head, tail = rx_tail;
+  uint32_t avail = (head + APP_RX_SIZE - tail) % APP_RX_SIZE; if (avail > max) avail = max;
+  if (!avail) return 0;
+  uint32_t first = APP_RX_SIZE - tail; if (first > avail) first = avail;
+  memcpy(dst, (const void *)(rx_ring + tail), first);
+  if (avail > first) memcpy(dst + first, (const void *)rx_ring, avail - first);
+  rx_tail = (tail + avail) % APP_RX_SIZE;
+  if (!rx_armed) { __disable_irq(); rx_arm(); __enable_irq(); }
+  return avail;
 }
 int usb_cdc_ready(void) {
   return port_open && hUsbDevice.dev_state == USBD_STATE_CONFIGURED;
