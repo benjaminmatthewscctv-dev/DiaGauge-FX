@@ -92,6 +92,11 @@ Untested on hardware (nothing in this list has run on the board yet): the SD 12 
   shows up as horizontal shake on the panel.
 - **Caches** are on (I-cache, D-cache with the SDRAM window write-through). Static RAM use must stay below the 128 KB DTCM: a build with 164 KB crashed
   at boot for reasons not yet understood, so the serial and USB rings are 16 KB each.
+- **Chip quirk (appeared late on 2026-09-18)**: this particular MCU hangs on a set/way clean-and-invalidate of the data cache issued while that cache is
+  disabled (which is what CMSIS `SCB_DisableDCache` does internally). The firmware never flushes before enabling the cache, and the updater flushes while
+  the cache is on and then simply clears the enable bit. If a build ever boots silently (no banner on J1, no green LED, no USB) while the ROM bootloader
+  still answers, suspect this first: the boot prints progress letters A to H on J1, and `bl_session.py` shows six seconds of boot output after its jump.
+- The green LED on PD5 is active-low.
 - Front-button wiggle for the touch hunt: `Wc<idx>[secs]` toggles one output candidate 1 s high / 1 s low (PA4 and PC6 refused).
 
 ## Incident log
