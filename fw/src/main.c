@@ -1,0 +1,525 @@
+// DiaGauge FX cyberdeck firmware, milestone 9: the full suite.
+//   display + DMA2D graphics, VT100 terminal, page UI on the front buttons, microSD (FatFs/exFAT), QSPI settings,
+//   RTC clock, ADC vitals, CAN listener, native USB (CDC console or mass-storage), host drawing/file API.
+// Host commands travel inside ESC _ <cmd> ESC \ over J1 (USART1), USART3 or native USB so they never reach the screen.
+#include "board.h"
+#include "gfx.h"
+#include "storage.h"
+#include "vitals.h"
+#include "canbus.h"
+#include "input.h"
+#include "ui.h"
+#include "usb_device.h"
+#include "usbd_cdc_if.h"
+#include "fatfs/ff.h"
+#include "video.h"
+#include "iap.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define FW_NAME "m9 full suite"
+
+static UART_HandleTypeDef huart1, huart3;
+static char clk_note[64] = "HSE 25 MHz";
+int sdram_init(void);
+uint32_t sdram_test(uint32_t *ms_write, uint32_t *ms_read);
+int display_init(void); int backlight_init(void); void backlight_set(unsigned percent); void power_enable(int on);
+void fb_fill(uint8_t r, uint8_t g, uint8_t b); void fb_bars(void); void fb_gradient(void);
+void fb_checker(void); void fb_lines(void); void fb_ramps(void);
+int display_set_polarity(unsigned idx); int display_set_pixclk(unsigned mhz);
+void console_init(void); void console_clear(void); void console_putc(uint8_t ch); void console_puts(const char *s);
+void console_set_apc_handler(void (*cb)(const char *));
+void explore_run(void (*cb)(const char *)); void buzz_pin(unsigned i, unsigned ms);
+void swi2c_scan_all(void (*cb)(const char *)); void swi2c_reset_hunt(void (*cb)(const char *));
+int touch_init(char *msg, size_t n); int touch_read(uint16_t *x, uint16_t *y); int touch_irq_take(void); int touch_present(void);
+void touch_cursor_update(uint16_t x, uint16_t y); void touch_probe(void (*cb)(const char *));
+int spi_touch_read(int bus, unsigned cs, uint16_t *x, uint16_t *y, uint16_t *z);
+
+void SysTick_Handler(void) { HAL_IncTick(); }
+
+// ---- USART1 receive ring (interrupt fed) so bursts at 921600 never overrun the renderer
+#define RX_RING (1u << 14)   // 16 KB: plenty for 921600 baud bursts, keeps static data inside the DTCM
+static volatile uint8_t rxring[RX_RING];
+static volatile uint32_t rx_head = 0, rx_tail = 0, rx_dropped = 0;
+static uint32_t cur_baud = 115200;
+void USART1_IRQHandler(void) {
+  uint32_t isr = USART1->ISR;
+  if (isr & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE | USART_ISR_PE)) USART1->ICR = USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NCF | USART_ICR_PECF;
+  if (isr & USART_ISR_RXNE) {
+    uint8_t b = (uint8_t)USART1->RDR;
+    uint32_t next = (rx_head + 1) & (RX_RING - 1);
+    if (next != rx_tail) { rxring[rx_head] = b; rx_head = next; } else rx_dropped++;
+  }
+}
+static int cmd_src = 0;   // 1 = J1 UART, 2 = native USB: where the last byte came from (binary replies go back the same way)
+static int getkey(uint8_t *ch) {
+  if (rx_tail != rx_head) { *ch = rxring[rx_tail]; rx_tail = (rx_tail + 1) & (RX_RING - 1); cmd_src = 1; return 1; }
+  if (usb_cdc_read(ch)) { cmd_src = 2; return 1; }   // native-USB input feeds the same console/APC parser as J1
+  return 0;
+}
+static uint32_t rx_avail(void) { return (rx_head - rx_tail) & (RX_RING - 1); }
+uint32_t link_baud(void) { return cur_baud; }
+uint32_t link_dropped(void) { return rx_dropped; }
+
+// Caches: instruction cache on; data cache on with the SDRAM window (framebuffers, JPEG and transfer buffers) mapped
+// write-through so the LTDC always sees CPU writes. The only other bus masters are DMA2D (gfx.c invalidates after each
+// job) and the LTDC (read-only). SDMMC, QSPI, JPEG and USB are all driven by the CPU here, so internal SRAM stays coherent.
+static int cache_wb = 0;            // 0 = SDRAM write-through, 1 = write-back (writes leave the core as 32-byte bursts)
+static uint32_t ltdc_underruns = 0; // LTDC FIFO underruns seen (horizontal jitter on the panel)
+static void cache_sdram_mode(int wb) {
+  MPU_Region_InitTypeDef r = {0};
+  SCB_CleanInvalidateDCache();
+  HAL_MPU_Disable();
+  r.Enable = MPU_REGION_ENABLE; r.Number = MPU_REGION_NUMBER0; r.BaseAddress = SDRAM_BASE; r.Size = MPU_REGION_SIZE_32MB;
+  r.AccessPermission = MPU_REGION_FULL_ACCESS; r.IsCacheable = MPU_ACCESS_CACHEABLE; r.IsShareable = MPU_ACCESS_NOT_SHAREABLE;
+  r.IsBufferable = wb ? MPU_ACCESS_BUFFERABLE : MPU_ACCESS_NOT_BUFFERABLE;      // TEX1 C1 B1 = write-back write-allocate
+  r.TypeExtField = wb ? MPU_TEX_LEVEL1 : MPU_TEX_LEVEL0; r.SubRegionDisable = 0; r.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+  HAL_MPU_ConfigRegion(&r);
+  HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
+  __DSB(); __ISB();
+  cache_wb = wb;
+}
+static void cache_init(void) {
+  cache_sdram_mode(0);
+  SCB_EnableICache();
+  SCB_EnableDCache();
+}
+static void ltdc_poll_underrun(void) {
+  if (LTDC->ISR & LTDC_ISR_FUIF) { LTDC->ICR = LTDC_ICR_CFUIF; ltdc_underruns++; }
+}
+
+static void clock_init(void) {
+  RCC_OscInitTypeDef o = {0};
+  RCC_ClkInitTypeDef c = {0};
+  __HAL_RCC_PWR_CLK_ENABLE();
+  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
+  o.OscillatorType = RCC_OSCILLATORTYPE_HSE; o.HSEState = RCC_HSE_ON;
+  o.PLL.PLLState = RCC_PLL_ON; o.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+  o.PLL.PLLM = 25; o.PLL.PLLN = 400; o.PLL.PLLP = RCC_PLLP_DIV2; o.PLL.PLLQ = 8;
+  if (HAL_RCC_OscConfig(&o) != HAL_OK) {
+    memset(&o, 0, sizeof o);
+    o.OscillatorType = RCC_OSCILLATORTYPE_HSI; o.HSIState = RCC_HSI_ON; o.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+    o.PLL.PLLState = RCC_PLL_ON; o.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+    o.PLL.PLLM = 16; o.PLL.PLLN = 400; o.PLL.PLLP = RCC_PLLP_DIV2; o.PLL.PLLQ = 8;
+    HAL_RCC_OscConfig(&o);
+    strcpy(clk_note, "HSI fallback (HSE failed)");
+  }
+  HAL_PWREx_EnableOverDrive();
+  c.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+  c.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK; c.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  c.APB1CLKDivider = RCC_HCLK_DIV4; c.APB2CLKDivider = RCC_HCLK_DIV2;
+  HAL_RCC_ClockConfig(&c, FLASH_LATENCY_6);
+}
+
+static void uart1_apply(uint32_t baud) {
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = baud; huart1.Init.WordLength = UART_WORDLENGTH_8B; huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_NONE; huart1.Init.Mode = UART_MODE_TX_RX; huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  HAL_UART_Init(&huart1);
+  __HAL_UART_ENABLE_IT(&huart1, UART_IT_RXNE);
+  HAL_NVIC_SetPriority(USART1_IRQn, 5, 0); HAL_NVIC_EnableIRQ(USART1_IRQn);
+  cur_baud = baud;
+}
+
+static void uart_init(void) {
+  GPIO_InitTypeDef g = {0};
+  __HAL_RCC_GPIOA_CLK_ENABLE(); __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_USART1_CLK_ENABLE(); __HAL_RCC_USART3_CLK_ENABLE();
+  g.Mode = GPIO_MODE_AF_PP; g.Pull = GPIO_PULLUP; g.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  g.Alternate = GPIO_AF7_USART1; g.Pin = GPIO_PIN_9 | GPIO_PIN_10;  HAL_GPIO_Init(GPIOA, &g);
+  g.Alternate = GPIO_AF7_USART3; g.Pin = GPIO_PIN_10 | GPIO_PIN_11; HAL_GPIO_Init(GPIOC, &g);
+  huart3.Instance = USART3;
+  huart3.Init.BaudRate = 115200; huart3.Init.WordLength = UART_WORDLENGTH_8B; huart3.Init.StopBits = UART_STOPBITS_1;
+  huart3.Init.Parity = UART_PARITY_NONE; huart3.Init.Mode = UART_MODE_TX_RX; huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart3.Init.OverSampling = UART_OVERSAMPLING_16;
+  HAL_UART_Init(&huart3);
+  uart1_apply(115200);
+}
+
+static void say(const char *s) {
+  HAL_UART_Transmit(&huart1, (const uint8_t *)s, strlen(s), 100);
+  HAL_UART_Transmit(&huart3, (const uint8_t *)s, strlen(s), 100);
+  usb_cdc_write((const uint8_t *)s, strlen(s));
+}
+static void report(const char *t) { console_puts(t); say(t); }
+static void reply_src(const char *s) {
+  if (cmd_src == 2) usb_cdc_write((const uint8_t *)s, strlen(s));
+  else HAL_UART_Transmit(&huart1, (const uint8_t *)s, (uint16_t)strlen(s), 100);
+}
+void app_run_explorer(void) { explore_run(report); }
+
+typedef struct { GPIO_TypeDef *port; uint16_t pin; const char *name; } outpin_t;
+static const outpin_t cands[] = { OUT_CANDIDATES };
+#define NCANDS (sizeof cands / sizeof cands[0])
+static int cand_index(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'd') return 10 + ch - 'a';
+  return -1;
+}
+static void out_mode(unsigned i) {
+  GPIO_InitTypeDef g = {0};
+  g.Pin = cands[i].pin; g.Mode = GPIO_MODE_OUTPUT_PP; g.Pull = GPIO_NOPULL; g.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(cands[i].port, &g);
+}
+
+// ---- binary transfer modes fed from the serial/USB stream
+static volatile uint32_t image_pending = 0;   // bytes still expected in raw image mode
+static uint32_t pending_baud = 0;
+static uint32_t upload_pending = 0, upload_done = 0;   // bytes still expected / written for U<file>
+static uint32_t xfer_last_rx = 0;                      // last byte time for the binary modes (reset when a transfer starts)
+// J<len>: one JPEG frame (video streaming / second-monitor mode) ; w<len> <crc>: a firmware image for self-update
+#define FRAME_BUF ((uint8_t *)(SDRAM_BASE + 16u * 1024u * 1024u))
+#define FRAME_MAX (2u * 1024u * 1024u)
+static uint32_t frame_pending = 0, frame_len = 0, frame_fill = 0;
+static uint32_t fw_pending = 0, fw_len = 0, fw_fill = 0, fw_crc = 0;
+
+static void reply_src(const char *s);   // answer on the link the command came from (defined after say)
+static FIL upload_file; static int upload_open = 0;
+#define UPBUF ((uint8_t *)(SDRAM_BASE + 12u * 1024u * 1024u))
+#define UPBUF_SIZE 32768u
+static uint32_t upbuf_fill = 0;
+static char upload_name[96];
+
+static char upload_err[64] = "";
+static int upload_flush(void) {   // 0 = ok; on failure records why and returns -1
+  UINT n = 0;
+  if (!upload_open || !upbuf_fill) return 0;
+  FRESULT r = f_write(&upload_file, UPBUF, upbuf_fill, &n);
+  if (r != FR_OK || n != upbuf_fill) { snprintf(upload_err, sizeof upload_err, "f_write=%d wrote %lu/%lu, sd err 0x%lX at block %lu", r, (unsigned long)n, (unsigned long)upbuf_fill, (unsigned long)sd_last_error(), (unsigned long)sd_last_error_block()); upbuf_fill = 0; return -1; }
+  upbuf_fill = 0;
+  return 0;
+}
+static void upload_finish(const char *why) {
+  char line[160];
+  int bad = upload_flush() || upload_err[0];
+  if (upload_open) { f_close(&upload_file); upload_open = 0; }
+  if (bad) snprintf(line, sizeof line, "upload FAILED after %lu bytes -> %s (%s)\r\n", (unsigned long)upload_done, upload_name, upload_err);
+  else snprintf(line, sizeof line, "upload %s: %lu bytes -> %s\r\n", why, (unsigned long)upload_done, upload_name);
+  say(line);
+  upload_pending = 0;
+}
+
+// ---- helpers for command parsing
+static const char *skipsp(const char *s) { while (*s == ' ') s++; return s; }
+static uint32_t hexcol(const char **s) { char *e; uint32_t v = strtoul(*s, &e, 16); *s = e; return v & 0xFFFFFF; }
+static int nextint(const char **s) { char *e; long v = strtol(*s, &e, 10); *s = e; return (int)v; }
+
+static void help(void) {
+  say("host commands (ESC _ <cmd> ESC \\):\r\n"
+      "  ?            this list                  A  about/pinout summary\r\n"
+      "  G<0-6> g gg  page n / next / prev       b<0-7> backlight 0-70%  d<sec> idle dim seconds\r\n"
+      "  k<YYYYMMDDhhmmss> set clock   K clock   m vitals   S link stats   x save settings  Z defaults\r\n"
+      "  L<dir> list   R<file> cat   F<file> download   U<file> <bytes> upload raw   E<dir> mkdir   V<file> view BMP   Y<file> screenshot\r\n"
+      "  Q<hexaddr> <len> QSPI hex dump   q<file> QSPI -> SD backup (64 MB)   N<dir> image folder\r\n"
+      "  C<kbps> CAN listen-only   Cn<kbps> normal   Cs stats   Cx <id> <hex..> send   C0 off\r\n"
+      "  Dc <rgb>  Dr x y w h <rgb>  Do x y w h <rgb>  Dl x1 y1 x2 y2 <rgb>  Dt x y scale <rgb> text  Db x y w h pct <rgb>\r\n"
+      "  M usb mass-storage   Mc usb serial   Mb boot as drive on/off   I raw 800x480 BGR image   T1-5 patterns\r\n"
+      "  J<len> JPEG frame (video / 2nd monitor, ack '.')   P<file> play MJPEG AVI   p stop   j leave video page\r\n"
+      "  w<len> <crc32hex> firmware self-update (image follows; verified, programmed from RAM, then reset)\r\n"
+      "  B<1|2|4|9> baud 115200/230400/460800/921600   e explorer   i/r soft-I2C hunts   t/u/X touch   z<idx> tone\r\n"
+      "  s SDRAM test   h<idx>/l<idx> drive output pin   p/P PA4 high/low   v<hex> polarity   f<0-9> pixel clock\r\n");
+}
+
+// Maintenance commands delivered as ESC _ <cmd> ESC \  by the host.
+static void apc_handler(const char *cmd) {
+  char line[160];
+  if (!cmd[0]) return;
+  ui_activity();
+  char c = cmd[0];
+  const char *a = cmd + 1;
+  switch (c) {
+  case '?': help(); break;
+  case 'A': ui_set_page(PAGE_ABOUT); say("about page shown\r\n"); break;
+  case 'G': if (*a >= '0' && *a < '0' + PAGE_COUNT) { ui_set_page(*a - '0'); snprintf(line, sizeof line, "page -> %s\r\n", ui_page_name(ui_page())); say(line); } break;
+  case 'g': if (*a == 'g') ui_prev_page(); else ui_next_page(); snprintf(line, sizeof line, "page -> %s\r\n", ui_page_name(ui_page())); say(line); break;
+  case 'b': if (*a >= '0' && *a <= '9') { unsigned pct = (unsigned)(*a - '0') * 10; if (pct > 70) pct = 70; settings.backlight = (uint8_t)pct; ui_apply_backlight(); snprintf(line, sizeof line, "backlight -> %u%%\r\n", pct); say(line); } break;
+  case 'd': { int s = atoi(a); if (s < 0) s = 0; settings.dim_secs = (uint16_t)s; snprintf(line, sizeof line, "idle dim after %d s (0 = never)\r\n", s); say(line); } break;
+  case 'k': { datetime_t t; if (rtc_parse(a, &t) == 0 && rtc_set(&t) == 0) { rtc_format(&t, line, sizeof line, 1, 1); say("clock set: "); say(line); say("\r\n"); } else say("clock: use k YYYYMMDDhhmmss\r\n"); } break;
+  case 'K': { datetime_t t; if (rtc_get(&t) == 0) { rtc_format(&t, line, sizeof line, 1, 1); say(line); say(rtc_valid() ? " (set)" : " (NOT set)"); } else say("RTC unavailable"); snprintf(line, sizeof line, "  [%s]\r\n", rtc_diag_text()); say(line); } break;
+  case 'm': { vitals_t v; vitals_read(&v); snprintf(line, sizeof line, "vitals: VDDA %lu mV, core %ld C, PC5 %lu mV (%lu raw), uptime %lu s, SD %s, QSPI %s, USB %s\r\n",
+      (unsigned long)v.vdda_mv, (long)v.temp_c, (unsigned long)v.pc5_mv, (unsigned long)v.pc5_raw, (unsigned long)v.uptime_s, sd_status_text(), qspi_ok() ? "ok" : "none", usb_status_text()); say(line); } break;
+  case 'S': snprintf(line, sizeof line, "stats: baud %lu, rx dropped %lu, ring %lu, usb %s, page %s, ltdc underruns %lu, sdram cache %s\r\n", (unsigned long)cur_baud, (unsigned long)rx_dropped, (unsigned long)rx_avail(), usb_status_short(), ui_page_name(ui_page()), (unsigned long)ltdc_underruns, cache_wb ? "write-back" : "write-through"); say(line); break;
+  case 'n': cache_sdram_mode(*a == '1'); ltdc_underruns = 0; snprintf(line, sizeof line, "SDRAM cache mode -> %s (underrun counter reset)\r\n", cache_wb ? "write-back" : "write-through"); say(line); break;
+  case 'x': settings.page = (uint8_t)ui_page(); { int r = settings_save(); snprintf(line, sizeof line, "settings %s\r\n", r == 0 ? "saved to QSPI" : "save FAILED"); say(line); ui_toast(line); } break;
+  case 'Z': settings_defaults(); ui_apply_backlight(); say("settings reset to defaults (not saved; x to save)\r\n"); break;
+  case 'L': sd_ls(*a ? a : "/", report); break;
+  case 'R': if (*a) sd_cat(a, say, 1u << 20); break;
+  case 'F': {   // F<path>: binary download. Reply "file <bytes>\n" then the raw bytes (or "file 0\n" on error)
+    FIL f; UINT n;
+    if (!*a || !sd_mounted() || f_open(&f, a, FA_READ) != FR_OK) { say("file 0\n"); break; }
+    snprintf(line, sizeof line, "file %lu\n", (unsigned long)f_size(&f)); say(line);
+    int src = cmd_src;   // reply only on the link that asked, so the other one does not stall the transfer
+    while (f_read(&f, UPBUF, UPBUF_SIZE, &n) == FR_OK && n) {
+      if (src == 2) usb_cdc_write(UPBUF, n);
+      else HAL_UART_Transmit(&huart1, UPBUF, (uint16_t)n, 5000);
+    }
+    f_close(&f);
+  } break;
+  case 'E': { FRESULT r = *a ? f_mkdir(a) : FR_INVALID_NAME; snprintf(line, sizeof line, "mkdir %s: %s\r\n", a, r == FR_OK ? "ok" : r == FR_EXIST ? "already exists" : "failed"); say(line); } break;
+  case 'N': if (*a) { strncpy(settings.imgdir, a, sizeof settings.imgdir - 1); settings.imgdir[sizeof settings.imgdir - 1] = 0; snprintf(line, sizeof line, "image folder -> %s\r\n", settings.imgdir); say(line); } break;
+  case 'U': {   // U<path> <bytes>: raw bytes follow the command
+    const char *sp = strchr(a, ' ');
+    if (!sp || !sd_mounted()) { say("upload: U<path> <bytes>, SD must be mounted\r\n"); break; }
+    size_t nl = (size_t)(sp - a); if (nl >= sizeof upload_name) nl = sizeof upload_name - 1;
+    memcpy(upload_name, a, nl); upload_name[nl] = 0;
+    uint32_t len = strtoul(sp + 1, 0, 10);
+    if (!len || f_open(&upload_file, upload_name, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) { say("upload: cannot create file\r\n"); break; }
+    upload_open = 1; upload_pending = len; upload_done = 0; upbuf_fill = 0; xfer_last_rx = HAL_GetTick(); upload_err[0] = 0;
+    snprintf(line, sizeof line, "upload: send %lu raw bytes for %s\r\n", (unsigned long)len, upload_name); say(line);
+  } break;
+  case 'V': { char err[96]; ui_show_image(*a ? a : "/test.bmp", err, sizeof err); say(err); say("\r\n"); } break;
+  case 'Y': { const char *p = *a ? a : "/screenshot.bmp"; int r = gfx_screenshot(p); snprintf(line, sizeof line, "screenshot %s: %s\r\n", p, r == 0 ? "saved" : "FAILED (SD mounted?)"); say(line); } break;
+  case 'Q': {   // Q<hexaddr> <len>: hex dump from the QSPI flash
+    const char *s = a; uint32_t addr = strtoul(s, (char **)&s, 16); s = skipsp(s); uint32_t len = strtoul(s, 0, 10); if (!len || len > 4096) len = 256;
+    uint8_t buf[16];
+    for (uint32_t off = 0; off < len; off += 16) {
+      uint32_t n = len - off > 16 ? 16 : len - off;
+      if (qspi_read(addr + off, buf, n)) { say("QSPI read failed\r\n"); break; }
+      int p = snprintf(line, sizeof line, "%08lX: ", (unsigned long)(addr + off));
+      for (uint32_t i = 0; i < n; i++) p += snprintf(line + p, sizeof line - p, "%02X ", buf[i]);
+      p += snprintf(line + p, sizeof line - p, " ");
+      for (uint32_t i = 0; i < n; i++) p += snprintf(line + p, sizeof line - p, "%c", buf[i] >= 32 && buf[i] < 127 ? buf[i] : '.');
+      snprintf(line + p, sizeof line - p, "\r\n"); say(line);
+    }
+  } break;
+  case 'q': qspi_backup_to_sd(*a ? a : "/qspi_backup.bin", 64u * 1024u * 1024u, report); break;
+  case 'C': {
+    if (*a == 's') { snprintf(line, sizeof line, "CAN: %s %lu kbps %s, %lu frames, %lu/s, %lu errors\r\n", can_up() ? "up" : "off", (unsigned long)can_bitrate(), can_is_silent() ? "listen-only" : "normal", (unsigned long)can_rx_count(), (unsigned long)can_rx_rate(), (unsigned long)can_err_count()); say(line);
+      for (int i = 0; i < 16; i++) { can_frame_t f; if (can_last(i, &f)) break; char ft[64]; can_frame_text(&f, ft, sizeof ft); snprintf(line, sizeof line, "  %s\r\n", ft); say(line); } }
+    else if (*a == 'x') {   // Cx <id> <hex bytes...>
+      const char *s = skipsp(a + 1); uint32_t id = strtoul(s, (char **)&s, 16); uint8_t d[8]; int n = 0;
+      while (n < 8) { s = skipsp(s); if (!*s) break; d[n++] = (uint8_t)strtoul(s, (char **)&s, 16); }
+      int r = can_send(id, id > 0x7FF, d, (uint8_t)n);
+      snprintf(line, sizeof line, "CAN send %lX [%d]: %s\r\n", (unsigned long)id, n, r == 0 ? "queued" : r == -2 ? "refused (listen-only; use Cn<kbps>)" : "failed"); say(line);
+    } else {
+      int normal = *a == 'n'; if (normal) a++;
+      uint32_t k = strtoul(a, 0, 10);
+      if (k == 0) { can_stop(); settings.can_kbps = 0; say("CAN off\r\n"); }
+      else { int r = can_init(k, normal); if (r == 0) { settings.can_kbps = (uint16_t)k; settings.can_normal = (uint8_t)normal; } snprintf(line, sizeof line, "CAN %lu kbps %s: %s\r\n", (unsigned long)k, normal ? "NORMAL (drives the bus)" : "listen-only", r == 0 ? "up" : r == -1 ? "unsupported bitrate (use 1000/500/250/125/100/50/20/10)" : "init failed"); say(line); }
+    }
+  } break;
+  case 'D': {   // remote canvas drawing
+    if (ui_page() != PAGE_CANVAS) ui_set_page(PAGE_CANVAS);
+    const char *s = skipsp(a + 1);
+    switch (*a) {
+      case 'c': gfx_clear(hexcol(&s)); break;
+      case 'r': { int x = nextint(&s), y = nextint(&s), w = nextint(&s), h = nextint(&s); s = skipsp(s); gfx_fill(x, y, w, h, hexcol(&s)); } break;
+      case 'o': { int x = nextint(&s), y = nextint(&s), w = nextint(&s), h = nextint(&s); s = skipsp(s); gfx_rect(x, y, w, h, hexcol(&s)); } break;
+      case 'l': { int x0 = nextint(&s), y0 = nextint(&s), x1 = nextint(&s), y1 = nextint(&s); s = skipsp(s); gfx_line(x0, y0, x1, y1, hexcol(&s)); } break;
+      case 't': { int x = nextint(&s), y = nextint(&s), sc = nextint(&s); s = skipsp(s); uint32_t col = hexcol(&s); s = skipsp(s); gfx_text(x, y, sc, col, GFX_TRANSPARENT, s); } break;
+      case 'T': { int x = nextint(&s), y = nextint(&s), sc = nextint(&s); s = skipsp(s); uint32_t col = hexcol(&s); s = skipsp(s); uint32_t bgc = hexcol(&s); s = skipsp(s); gfx_text(x, y, sc, col, bgc, s); } break;
+      case 'b': { int x = nextint(&s), y = nextint(&s), w = nextint(&s), h = nextint(&s), pct = nextint(&s); s = skipsp(s); gfx_bar(x, y, w, h, pct, hexcol(&s), C_PANEL); } break;
+      default: say("draw: Dc Dr Do Dl Dt DT Db\r\n"); break;
+    }
+  } break;
+  case 'M':
+    if (*a == 'b') { settings.usb_msc = a[1] != '0'; snprintf(line, sizeof line, "boot USB mode: %s (x to save)\r\n", settings.usb_msc ? "mass storage" : "serial"); say(line); }
+    else if (*a == 'c') { say("USB -> serial console (re-enumerating)\r\n"); usb_set_mode(USB_MODE_CDC); }
+    else { say("USB -> mass storage: the SD card appears as a drive on the host; send Mc (over J1) to return\r\n"); usb_set_mode(USB_MODE_MSC); ui_toast("USB: SD card exposed as a drive"); }
+    break;
+  case 'I': if (ui_page() != PAGE_CANVAS) ui_set_page(PAGE_CANVAS); image_pending = (uint32_t)LCD_W * LCD_H * 3; say("image: send 1152000 raw B,G,R bytes\r\n"); break;
+  case 'T': if (ui_page() != PAGE_CANVAS) ui_set_page(PAGE_CANVAS);
+    switch (*a) { case '1': fb_checker(); break; case '2': fb_lines(); break; case '3': fb_ramps(); break; case '4': fb_gradient(); break; default: fb_bars(); break; }
+    snprintf(line, sizeof line, "pattern %c drawn\r\n", *a); say(line); break;
+  case 'c': if (*a == '0') { can_stop(); say("CAN off\r\n"); } else { if (ui_page() != PAGE_CANVAS) ui_set_page(PAGE_CANVAS); fb_bars(); say("bars\r\n"); } break;
+  case 'B': { uint32_t b = *a == '9' ? 921600 : *a == '4' ? 460800 : *a == '2' ? 230400 : 115200; snprintf(line, sizeof line, "baud -> %lu (switching now)\r\n", (unsigned long)b); say(line); pending_baud = b; } break;
+  case 'e': ui_set_page(PAGE_TERM); explore_run(report); break;
+  case 'i': ui_set_page(PAGE_TERM); swi2c_scan_all(report); break;
+  case 'r': ui_set_page(PAGE_TERM); swi2c_reset_hunt(report); break;
+  case 't': ui_set_page(PAGE_TERM); touch_probe(report); break;
+  case 'u': { char m[96]; touch_init(m, sizeof m); snprintf(line, sizeof line, "%s\r\n", m); report(line); } break;
+  case 'X': if (a[0] && a[1]) { int bus = a[0] == '6' ? 6 : 4; int cs = cand_index(a[1]);
+      for (int k = 0; k < 40 && cs >= 0; k++) { uint16_t x, y, z; if (spi_touch_read(bus, (unsigned)cs, &x, &y, &z) == 0) { snprintf(line, sizeof line, "SPI%d cs=%s X=%u Y=%u Z1=%u\r\n", bus, cands[cs].name, x, y, z); say(line); } HAL_Delay(100); } } break;
+  case 'z': { int j = cand_index(*a); if (j >= 0) { snprintf(line, sizeof line, "tone on %s\r\n", cands[j].name); say(line); buzz_pin((unsigned)j, 400); } } break;
+  case 's': { uint32_t mw, mr; uint32_t bad = sdram_test(&mw, &mr); snprintf(line, sizeof line, "SDRAM test: %lu bad, w %lu ms, r %lu ms\r\n", (unsigned long)bad, (unsigned long)mw, (unsigned long)mr); say(line); ui_set_page(ui_page()); } break;
+  case 'h': case 'l': { int j = cand_index(*a); if (j >= 0 && j < (int)NCANDS) { out_mode((unsigned)j); HAL_GPIO_WritePin(cands[j].port, cands[j].pin, c == 'h' ? GPIO_PIN_SET : GPIO_PIN_RESET); snprintf(line, sizeof line, "%s held %s\r\n", cands[j].name, c == 'h' ? "HIGH" : "LOW"); say(line); } } break;
+  case 'P': {   // P<file>: play an MJPEG AVI from the card
+    char e[96]; if (ui_page() != PAGE_VIDEO) ui_set_page(PAGE_VIDEO);
+    int r = video_play(*a ? a : "/videos/clip.avi", e, sizeof e); snprintf(line, sizeof line, "video: %s\r\n", e); say(line);
+    if (r) ui_set_page(PAGE_VIDEO);
+  } break;
+  case 'p': video_stop(); snprintf(line, sizeof line, "video: %s\r\n", video_status()); say(line); if (ui_page() == PAGE_VIDEO) ui_set_page(PAGE_VIDEO); break;
+  case 'j': ui_set_page(PAGE_DASH); say("video: left\r\n"); break;
+  case 'J': {   // J<len>: a JPEG frame follows; acknowledged with '.' (or '!' + reason) on the same link
+    uint32_t len = strtoul(a, 0, 10);
+    if (!len || len > FRAME_MAX) { reply_src("!bad length\n"); break; }
+    if (ui_page() != PAGE_VIDEO) { video_stop(); ui_set_page(PAGE_VIDEO); }
+    frame_len = frame_pending = len; frame_fill = 0; xfer_last_rx = HAL_GetTick();
+  } break;
+  case 'w': {   // w<len> <crc32 hex>: firmware image follows; verified, then programmed from RAM and the board resets
+    const char *s = a; uint32_t len = strtoul(s, (char **)&s, 10); s = skipsp(s); uint32_t crc = strtoul(s, 0, 16);
+    if (!len || len > IAP_MAX_LEN) { say("fw: w<len> <crc32hex>\r\n"); break; }
+    fw_len = fw_pending = len; fw_fill = 0; fw_crc = crc; xfer_last_rx = HAL_GetTick();
+    snprintf(line, sizeof line, "fw: send %lu bytes\r\n", (unsigned long)len); say(line);
+  } break;
+  case 'v': { int idx = (*a >= '0' && *a <= '9') ? *a - '0' : (*a >= 'a' && *a <= 'f') ? 10 + *a - 'a' : -1; if (idx >= 0) { display_set_polarity((unsigned)idx); snprintf(line, sizeof line, "polarity %d\r\n", idx); say(line); } } break;
+  case 'f': if (*a >= '0' && *a <= '9') { int mhz = display_set_pixclk(12 + 4 * (unsigned)(*a - '0')); snprintf(line, sizeof line, "pixel clock -> %d MHz\r\n", mhz); say(line); } break;
+  case 'W': if (*a == 't') {   // Wt<0|1>: touch power-on with INT (PC2) held low (0) or high (1) through the power-up, then an I2C scan
+      int high = a[1] == '1'; char list[96]; int i2c1_scan(char *, size_t);
+      __HAL_RCC_GPIOC_CLK_ENABLE(); __HAL_RCC_GPIOD_CLK_ENABLE();
+      HAL_NVIC_DisableIRQ(EXTI2_IRQn);
+      GPIO_InitTypeDef g = {0}; g.Pin = GPIO_PIN_2; g.Mode = GPIO_MODE_OUTPUT_PP; g.Pull = GPIO_NOPULL; g.Speed = GPIO_SPEED_FREQ_LOW; HAL_GPIO_Init(GPIOC, &g);
+      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_2, high ? GPIO_PIN_SET : GPIO_PIN_RESET);
+      out_mode(8); HAL_GPIO_WritePin(GPIOD, GPIO_PIN_2, GPIO_PIN_RESET); HAL_Delay(500);      // panel power off
+      HAL_GPIO_WritePin(GPIOD, GPIO_PIN_2, GPIO_PIN_SET); HAL_Delay(60);                       // power on, INT level sampled by the chip
+      g.Mode = GPIO_MODE_INPUT; g.Pull = GPIO_PULLUP; HAL_GPIO_Init(GPIOC, &g);                // release INT
+      HAL_Delay(300);
+      int found = i2c1_scan(list, sizeof list);
+      snprintf(line, sizeof line, "touch power-on with INT %s: %d device(s)%s\r\n", high ? "HIGH" : "LOW", found, found > 0 ? list : "");
+      report(line);
+      break;
+    } else if (*a == 'c') {   // Wc<idx>[secs]: slow wiggle of an output candidate, 1 s high / 1 s low, ends high (meter on J4 pin 4/5)
+      int j = cand_index(a[1]); int secs = a[2] ? atoi(a + 2) : 40; if (secs < 4) secs = 4; if (secs > 300) secs = 300;
+      if (j < 0 || j >= (int)NCANDS) { say("Wc<idx>: idx 0-9,a-d from the candidate list\r\n"); break; }
+      if (!strcmp(cands[j].name, "PA4") || !strcmp(cands[j].name, "PC6")) { say("refused: that pin resets or powers off the board\r\n"); break; }
+      out_mode((unsigned)j);
+      snprintf(line, sizeof line, "wiggling %s: 1 s high / 1 s low for %d s, ends high\r\n", cands[j].name, secs); say(line);
+      for (int q = 0; q < secs; q++) { HAL_GPIO_WritePin(cands[j].port, cands[j].pin, (q & 1) ? GPIO_PIN_RESET : GPIO_PIN_SET); HAL_Delay(1000); }
+      HAL_GPIO_WritePin(cands[j].port, cands[j].pin, GPIO_PIN_SET); say("done, pin left high\r\n");
+      break;
+    } else {   // W<pin>: square-wave a probe pin at 2 Hz for 16 s so a meter on J4 shows which line follows
+    static const struct { GPIO_TypeDef *port; uint16_t pin; const char *nm; } probe[] = {
+      {GPIOB, GPIO_PIN_6, "PB6"}, {GPIOB, GPIO_PIN_7, "PB7"}, {GPIOB, GPIO_PIN_8, "PB8"}, {GPIOB, GPIO_PIN_9, "PB9"},
+      {GPIOH, GPIO_PIN_4, "PH4"}, {GPIOH, GPIO_PIN_5, "PH5"}, {GPIOB, GPIO_PIN_10, "PB10"}, {GPIOB, GPIO_PIN_11, "PB11"},
+      {GPIOC, GPIO_PIN_2, "PC2"}, {GPIOC, GPIO_PIN_0, "PC0"}, {GPIOC, GPIO_PIN_1, "PC1"}, {GPIOC, GPIO_PIN_3, "PC3"}, {GPIOD, GPIO_PIN_4, "PD4"} };
+    int pi = -1; for (unsigned k = 0; k < sizeof probe / sizeof probe[0]; k++) if (!strcmp(a, probe[k].nm)) { pi = (int)k; break; }
+    if (pi >= 0) {
+      __HAL_RCC_GPIOB_CLK_ENABLE(); __HAL_RCC_GPIOC_CLK_ENABLE(); __HAL_RCC_GPIOD_CLK_ENABLE(); __HAL_RCC_GPIOH_CLK_ENABLE();
+      if (probe[pi].port == GPIOC && probe[pi].pin == GPIO_PIN_2) HAL_NVIC_DisableIRQ(EXTI2_IRQn);   // the touch INT line: no interrupts while we drive it
+      GPIO_InitTypeDef g = {0}; g.Pin = probe[pi].pin; g.Mode = GPIO_MODE_OUTPUT_PP; g.Pull = GPIO_NOPULL; g.Speed = GPIO_SPEED_FREQ_LOW; HAL_GPIO_Init(probe[pi].port, &g);
+      snprintf(line, sizeof line, "wiggling %s: 1 s high / 1 s low for 30 s - watch J4 on the meter\r\n", probe[pi].nm); say(line);
+      for (int q = 0; q < 30; q++) { HAL_GPIO_WritePin(probe[pi].port, probe[pi].pin, q & 1 ? GPIO_PIN_RESET : GPIO_PIN_SET); HAL_Delay(1000); }
+      g.Mode = GPIO_MODE_INPUT; g.Pull = GPIO_PULLUP; HAL_GPIO_Init(probe[pi].port, &g);   // back to a pulled-up input
+      say("done, pin released (input, pull-up)\r\n");
+    } else say("W<PB6|PB7|PB8|PB9|PH4|PH5|PB10|PB11|PC2|PC0|PC1|PC3|PD4> or Wc<idx>\r\n");
+  } break;
+  case 'y': video_set_dma2d(*a != '0'); snprintf(line, sizeof line, "video colour conversion: %s\r\n", *a != '0' ? "DMA2D hardware" : "CPU (jpeg_utils)"); say(line); break;
+  default: snprintf(line, sizeof line, "apc '%s' ignored (? for help)\r\n", cmd); say(line); break;
+  }
+}
+
+int main(void) {
+  SCB->VTOR = FLASH_BASE;
+  __DSB(); __ISB();
+  HAL_Init();
+  cache_init();
+  clock_init();
+  SystemCoreClockUpdate();
+  HAL_InitTick(0);   // highest priority: HAL timeouts must keep counting inside the USB (MSC block I/O) and CAN interrupts
+  uart_init();
+  __HAL_RCC_GPIOD_CLK_ENABLE(); __HAL_RCC_GPIOE_CLK_ENABLE();
+
+  char line[160];
+  HAL_Delay(300);
+  snprintf(line, sizeof line, "\r\n== DiaGauge FX cyberdeck fw %s == clock %s, SYSCLK %lu Hz\r\n", FW_NAME, clk_note, (unsigned long)HAL_RCC_GetSysClockFreq());
+  say(line);
+  int sd = sdram_init();
+  uint32_t mw = 0, mr = 0, bad = 0;
+  if (sd == 0) bad = sdram_test(&mw, &mr);
+  snprintf(line, sizeof line, "SDRAM %s: %lu bad words\r\n", sd == 0 ? "ok" : "FAILED", (unsigned long)bad); say(line);
+
+  // panel power and the stock firmware's resting output levels (PA4 rail enable, LED, PC8 low)
+  power_enable(1);
+  HAL_Delay(100);
+  for (unsigned i = 0; i < NCANDS; i++) {
+    if (!strcmp(cands[i].name, "PA4") || cands[i].pin == LED_GREEN_PIN || !strcmp(cands[i].name, "PC8")) continue;
+    out_mode(i); HAL_GPIO_WritePin(cands[i].port, cands[i].pin, GPIO_PIN_SET);
+  }
+  HAL_Delay(50);
+  console_init();
+  int di = display_init();
+  int bl = backlight_init();
+  backlight_set(30);
+  GPIO_InitTypeDef g = {0};
+  g.Pin = LED_GREEN_PIN; g.Mode = GPIO_MODE_OUTPUT_PP; g.Pull = GPIO_NOPULL; g.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(LED_GREEN_GPIO, &g); HAL_GPIO_WritePin(LED_GREEN_GPIO, LED_GREEN_PIN, GPIO_PIN_SET);
+  gfx_init();
+
+  // storage + settings (hold MAIN at boot to ignore saved settings)
+  input_init();
+  int qs = qspi_init();
+  int cfg = settings_load();
+  int safe_boot = input_down(BTN_MAIN);
+  if (safe_boot) { settings_defaults(); cfg = 2; }
+  snprintf(line, sizeof line, "QSPI %s, settings %s\r\n", qs == 0 ? "ok" : "MISSING", cfg == 0 ? "loaded" : cfg == 2 ? "defaults (MAIN held)" : "defaults");
+  say(line);
+  int sdm = sd_mount();
+  snprintf(line, sizeof line, "microSD: %s\r\n", sd_status_text()); say(line);
+  vitals_init();
+  video_init();
+  { datetime_t t; if (rtc_get(&t) == 0) { rtc_format(&t, line, sizeof line, 1, 1); say("RTC "); say(line); say(rtc_valid() ? "\r\n" : " (not set)\r\n"); } }
+  if (settings.can_kbps) { int r = can_init(settings.can_kbps, settings.can_normal); snprintf(line, sizeof line, "CAN1 %u kbps %s: %s\r\n", settings.can_kbps, settings.can_normal ? "normal" : "listen-only", r == 0 ? "up" : "failed"); say(line); }
+  { char m[96]; touch_init(m, sizeof m); snprintf(line, sizeof line, "%s\r\n", m); say(line); }
+  MX_USB_DEVICE_Init();   // needs the 48 MHz clock from display_init's PLLSAI
+  snprintf(line, sizeof line, "display %d, backlight %d, USB %s, console on USART1 + USART3 + native USB\r\n", di, bl, usb_status_text()); say(line);
+  console_set_apc_handler(apc_handler);
+
+  console_puts("\x1b[1;92mDiaGauge FX\x1b[0m  cyberdeck  \x1b[90m|\x1b[0m  STM32F769 @ 200 MHz  \x1b[90m|\x1b[0m  800x480 RGB888  \x1b[90m|\x1b[0m  fw " FW_NAME "\r\n");
+  snprintf(line, sizeof line, "\x1b[90mSDRAM 32 MB %s (%lu bad, w %lu ms, r %lu ms)   QSPI %s   microSD %s\x1b[0m\r\n",
+           sd == 0 ? "ok" : "FAILED", (unsigned long)bad, (unsigned long)mw, (unsigned long)mr, qs == 0 ? "ok" : "none", sdm == 0 ? "mounted" : "none");
+  console_puts(line);
+  console_puts("\x1b[90mserial J1 115200 8N1 or USB CDC -> this screen. VT100 subset: CR LF BS TAB FF, ESC[H J K m A-D s u, ESC c\x1b[0m\r\n");
+  console_puts("\x1b[90mhost commands: ESC _ <cmd> ESC \\   (? lists them)   MAIN button: next page, hold: page action\x1b[0m\r\n\r\n");
+  ui_init();
+  ui_apply_backlight();
+  if (settings.explore_at_boot) { ui_set_page(PAGE_TERM); explore_run(report); }
+  console_puts("\x1b[36m>\x1b[0m ");
+
+  volatile uint8_t *fb = (volatile uint8_t *)SDRAM_BASE;
+  uint32_t img_off = 0, last_sdpoll = 0;
+  btn_event_t ev;
+  while (1) {
+    ui_tick();
+    video_tick();
+    ltdc_poll_underrun();
+    { static uint32_t last_clean = 0; if (cache_wb && HAL_GetTick() - last_clean >= 8) { last_clean = HAL_GetTick(); SCB_CleanDCache(); } }   // write-back: push UI drawing out to the LTDC
+    while (input_poll(&ev)) ui_button(&ev);
+    if (HAL_GetTick() - last_sdpoll > 500) { last_sdpoll = HAL_GetTick(); if (usb_mode() != USB_MODE_MSC && !upload_open) sd_poll(); }
+    { static uint32_t last_t = 0; if (touch_present() && (touch_irq_take() || HAL_GetTick() - last_t > 20)) { last_t = HAL_GetTick(); uint16_t tx, ty; int r = touch_read(&tx, &ty); if (r == 1) { ui_activity(); touch_cursor_update(tx, ty); snprintf(line, sizeof line, "touch %u,%u\r\n", tx, ty); say(line); } } }
+    if (pending_baud) {                     // let the ack drain, then switch
+      HAL_Delay(20); uint32_t b = pending_baud; pending_baud = 0; uart1_apply(b);
+      rx_head = rx_tail = 0;
+    }
+    if (image_pending) {
+      uint8_t ch;
+      if (getkey(&ch)) { fb[img_off++] = ch; xfer_last_rx = HAL_GetTick(); if (--image_pending == 0) { snprintf(line, sizeof line, "image complete: %lu bytes, dropped %lu\r\n", (unsigned long)img_off, (unsigned long)rx_dropped); say(line); img_off = 0; } }
+      else if (img_off && HAL_GetTick() - xfer_last_rx > 5000) { snprintf(line, sizeof line, "image aborted after %lu bytes\r\n", (unsigned long)img_off); say(line); image_pending = 0; img_off = 0; }
+      continue;
+    }
+    if (frame_pending) {   // JPEG frame bytes -> decode + flip -> one-byte ack
+      uint8_t ch;
+      uint32_t got = 0;
+      while (frame_pending && getkey(&ch)) { FRAME_BUF[frame_fill++] = ch; frame_pending--; got++; }
+      if (got) xfer_last_rx = HAL_GetTick();          // only fresh bytes restart the timeout (a cut stream must not hang here)
+      if (frame_pending == 0) { char e[96]; if (video_show_jpeg(FRAME_BUF, frame_len, e, sizeof e) == 0) reply_src("."); else { reply_src("!"); reply_src(e); reply_src("\n"); } }
+      else if (HAL_GetTick() - xfer_last_rx > 3000) { frame_pending = 0; reply_src("!frame timed out\n"); }
+      continue;
+    }
+    if (fw_pending) {      // firmware image bytes -> verify -> program from RAM -> reset
+      uint8_t ch;
+      uint32_t got = 0;
+      while (fw_pending && getkey(&ch)) { IAP_BUF[fw_fill++] = ch; fw_pending--; got++; }
+      if (got) xfer_last_rx = HAL_GetTick();
+      if (fw_pending == 0) {
+        char m[96]; int r = iap_check(IAP_BUF, fw_len, fw_crc, m, sizeof m);
+        snprintf(line, sizeof line, "fw: %s%s\r\n", m, r == 0 ? " - programming, back in a few seconds" : " - REJECTED, nothing changed"); say(line);
+        if (r == 0) { HAL_Delay(300); ui_toast("firmware update in progress"); iap_program(IAP_BUF, fw_len); }
+      }
+      else if (HAL_GetTick() - xfer_last_rx > 5000) { fw_pending = 0; say("fw: transfer timed out, nothing changed\r\n"); }
+      continue;
+    }
+    if (upload_pending) {
+      uint8_t ch;
+      if (getkey(&ch)) {
+        UPBUF[upbuf_fill++] = ch; upload_done++; xfer_last_rx = HAL_GetTick();
+        if (upbuf_fill == UPBUF_SIZE && upload_flush()) { upload_finish("aborted"); continue; }   // write failed: stop now, say why
+        if (--upload_pending == 0) upload_finish("complete");
+      } else if (HAL_GetTick() - xfer_last_rx > 5000) upload_finish("TIMED OUT");
+      continue;
+    }
+    uint8_t ch;
+    if (getkey(&ch)) { ui_activity(); console_putc(ch); }
+  }
+}

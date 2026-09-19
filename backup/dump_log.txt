@@ -1,0 +1,24 @@
+synced after 0.0s
+option bytes @1FFF0000: FF AA 00 55 FF AA 00 55 FF FF 00 00 FF FF 00 00 80 00 7F FF 80 00 7F FF 40 00 BF FF 40 00 BF FF
+unique id: 200036001651363336393730
+flash size (KB): 2048
+      0 KB      0s
+    128 KB     19s
+    256 KB     37s
+    384 KB     56s
+    512 KB     75s
+    640 KB     94s
+    768 KB    113s
+    896 KB    131s
+   1024 KB    150s
+   1152 KB    169s
+   1280 KB    188s
+   1408 KB    207s
+   1536 KB    225s
+   1664 KB    244s
+   1792 KB    262s
+   1920 KB    281s
+dump complete in 300s
+verify: OK
+sha256: 9cc1c41f2693932862b09425ec80842d131b115e1f40edace8ce3883911ec8fe
+blank 4K pages: 186 of 512

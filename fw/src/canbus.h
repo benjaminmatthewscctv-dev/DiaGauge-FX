@@ -1,0 +1,19 @@
+// CAN1 (PA11 RX / PA12 TX, AF9) for the DiaGauge FX. Listen-only by default so it can sit on a live vehicle bus safely.
+#pragma once
+#include "board.h"
+#include <stddef.h>
+
+typedef struct { uint32_t id; uint8_t ext, len, data[8]; uint32_t tick; } can_frame_t;
+
+int  can_init(uint32_t kbps, int normal_mode);   // 0 = ok; normal_mode 0 = silent (listen-only)
+void can_stop(void);
+int  can_up(void);
+int  can_send(uint32_t id, int ext, const uint8_t *data, uint8_t len);
+uint32_t can_rx_count(void);
+uint32_t can_rx_rate(void);                       // frames in the last second
+uint32_t can_err_count(void);
+uint32_t can_bitrate(void);
+int  can_is_silent(void);
+int  can_last(int back, can_frame_t *out);        // back = 0 newest .. 15 oldest; 0 = ok
+void can_reset_stats(void);
+void can_frame_text(const can_frame_t *f, char *out, size_t n);

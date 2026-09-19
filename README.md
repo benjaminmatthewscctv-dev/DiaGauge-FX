@@ -1,0 +1,106 @@
+# DiaGauge FX → cyberdeck display
+
+A salvaged Estronix DiaGauge FX automotive gauge (board `DIAGAUGE_FX_MP01 Ver R2`, STM32F769NIH6, 32 MB SDRAM,
+800x480 RGB panel) running our own firmware as a serial terminal / display head. Bring-up completed 2026-09-18.
+
+## Folder
+- `backup/` — full 2 MB dump of the factory firmware + option bytes (sha256 9cc1c41f…). Restore with `tools/bl_flash.py backup/diagauge_fx_flash_2MB.bin`.
+- `fw/` — PlatformIO project (platform `ststm32`, board `disco_f769ni`, framework `stm32cube`). `pio run` builds `fw/.pio/build/diagauge/firmware.bin`.
+  - `src/board.h` recovered pinout and display/SDRAM parameters · `src/display.c` LTDC, backlight PWM, panel power ·
+    `src/sdram.c` FMC SDRAM · `src/console.c` terminal renderer · `src/font12x24.h` generated font · `src/main.c`
+- `tools/` — `bl_flash.py` (flash via ROM bootloader), `bl_dump.py`, `bl_probe2.py`, `uart_bridge/` (Nano ESP32 bridge sketch),
+  `gen_font.py`, `term.py` (send text / escapes / maintenance commands to the panel).
+- `PINOUT.md` — every recovered pin, with roles.
+
+## Hardware hookup
+Arduino Nano ESP32 running `tools/uart_bridge` as a USB↔UART bridge (the gauge's own USB is on the OTG_HS port, which the
+ROM bootloader cannot serve, so DFU is impossible; SWD is disabled by the stock firmware but the ROM UART bootloader works).
+
+| Nano ESP32 | Gauge J1 (square pad = pin 1, right-hand end) |
+|---|---|
+| GND | J1-2 GND |
+| D0 / RX0 | J1-4 STM32 TX (USART1 PA9) |
+| D1 / TX0 | J1-5 STM32 RX (USART1 PA10) |
+| — | J1-1 3.3 V (never connect) |
+| jumper J1-3 ↔ J1-1 | BOOT0 high → ROM bootloader on next power-up |
+
+Gauge powered from its own mini-USB. SW1 pads = reset.
+
+## Flashing
+1. Jumper J1-3 to J1-1. Start `python tools/bl_session.py fw/.pio/build/diagauge/firmware.bin` — ONE held-open session: it opens the port first, waits up to 5 min, then syncs, identifies, reads option bytes, lifts readout/write protection if set (readout-unprotect mass-erases the chip, which is fine), erases, writes, verifies and jumps. Never close and reopen the port mid-session: each open makes the bridge rebuild its UART and the stray byte desynchronises the bootloader's command parser. `bl_flash_legacy.py` is the older per-step tool; avoid it.
+2. Unplug/replug the gauge USB. The script syncs the bootloader, erases only the sectors the image spans, writes, verifies, and jumps.
+3. Remove the jumper to have the firmware boot by itself on power-up.
+Never let a tool toggle DTR/RTS on the Nano port (it reboots the Nano into ROM download mode; recover with
+`esptool --chip esp32s3 --port COMx --before no_reset --after hard_reset chip_id`).
+
+## Terminal protocol (USART1 on J1, 115200 8N1)
+66 columns × 20 rows, 12×24 font. Handles CR LF BS TAB FF; `ESC c` reset; `ESC[H`/`ESC[r;cH` cursor, `ESC[2J` clear,
+`ESC[K` clear line, `ESC[A-D` moves, `ESC[s`/`ESC[u` save/restore, `ESC[m` colours 30-37/90-97 fg, 40-47/100-107 bg, 1 bold, 7 inverse, 0 reset.
+Maintenance commands ride inside `ESC _ <cmd> ESC \`: `b<0-9>` backlight (capped 70 % on USB power), `h<idx>`/`l<idx>` hold an output
+high/low, `p`/`P` PA4, `s` SDRAM test, `c` colour bars, `T<1-5>` test patterns (checker, lines, ramps, gradient, bars),
+`I` raw image (then 800x480x3 bytes B,G,R straight into the framebuffer), `B<1|2|4|9>` switch USART1 to 115200/230400/460800/921600,
+`v<hex>` LTDC polarity combo, `f<0-9>` pixel clock 12+4n MHz, `S` receive statistics. Receive is interrupt-driven into a 64 KB ring.
+
+Examples: `python tools/term.py --image photo.jpg --fast` (resizes to 800x480, pushes at 921600, drops back) · `python tools/term.py --pattern 3` · `python tools/term.py --demo` · `python tools/term.py "\e[1;92mhello\e[0m\r\n"` · `python tools/term.py --apc b4`
+
+## Full suite firmware (m9, flashed 2026-09-18)
+Everything mapped on the board is now a feature (RAM 18 %, flash 4.8 %). Verified on the hardware the same evening: SD mount (Pi boot card, FAT32, long
+names), QSPI 4-byte reads, ADC vitals, CAN1 bring-up, canvas drawing, binary download, button page cycling, RTC on the LSE crystal surviving power cycles
+(needed the F7's RTC APB clock bit, see PINOUT), native USB CDC as COM17 (0483:5740) driving the same command set, and USB mass-storage mode
+(`M`) mounting the microSD on Windows as a removable drive with the gauge acting as the card reader (`Mc` returns to serial). Mode switches and boot force a
+real detach (PHY off + D+/D- driven low 300 ms) because Windows ignored the OTG soft-disconnect alone.
+Flash updates with `python tools/bl_session.py fw/.pio/build/diagauge/firmware.bin` exactly as before.
+
+**Pages** (MAIN button PD4 short press cycles; hold = page action; PC0/PC1 = previous/next item; PC3 = action):
+dashboard (vitals, storage, links, inputs, 1 Hz) · terminal (the VT100 console, now 66x19 under a 24 px status bar) ·
+images (24-bit BMPs from `/images` on the microSD, hold = next, optional slideshow) · clock (RTC, big digits, 12/24 h) ·
+CAN monitor (last 15 frames, rate, errors) · canvas (host draws here) · about (pinout + command list).
+Idle dimming after 120 s (configurable), any button/serial/touch input wakes it. Settings persist in the last 4 KB of the QSPI flash
+(backlight, start page, dim, CAN, USB mode, image folder) and survive power cycles; hold MAIN at boot to ignore them.
+
+**Storage**: FatFs R0.13 with exFAT (the 64 GB card) on SDMMC2, 1-bit bus, hot-plug on PG11. QSPI NOR driver in 4-byte address mode reaches all 64 MB;
+`q` backs the whole chip up to `/qspi_backup.bin` on the card. **USB-C**: CDC serial console by default (0483:5740, no driver) or, on `M`, a
+mass-storage device exposing the microSD (0483:5720) so BMPs can be dropped on it from the PC; `Mc` returns to serial; `Mb1` + `x` makes drive mode the boot default.
+**CAN1** (PA11/PA12): listen-only at 500 kbps by default so it is safe on a live vehicle bus; `Cn500` enables transmit. **RTC** on the LSE crystal, set from the host.
+
+**Host API** (`ESC _ <cmd> ESC \`, on J1, USART3 or USB CDC; `?` lists everything): `G<n>`/`g`/`gg` pages · `b<0-7>` backlight · `d<sec>` idle dim ·
+`k<YYYYMMDDhhmmss>`/`K` clock · `m` vitals · `S` link stats · `x` save settings · `Z` defaults · `L<dir>` list · `R<file>` cat · `F<file>` binary download
+(`file <n>\n` + bytes) · `U<file> <n>` upload n raw bytes · `V<file>` view BMP · `Y<file>` screenshot to SD · `Q<hexaddr> <n>` QSPI dump · `q[file]` QSPI backup ·
+`N<dir>` image folder · `C<kbps>` CAN listen-only, `Cn<kbps>` normal, `Cs` stats, `Cx <id> <hex..>` send, `C0` off · canvas drawing `Dc <rgb>`, `Dr x y w h <rgb>`,
+`Do` outline, `Dl x1 y1 x2 y2 <rgb>`, `Dt x y scale <rgb> text`, `DT x y scale <fg> <bg> text`, `Db x y w h pct <rgb>` · `M`/`Mc`/`Mb<0|1>` USB mode ·
+`I` raw image · `T1-5` patterns · `e` explorer · `B<1|2|4|9>` baud · plus the older pin/touch probes (`h l p P s v f W u t X z i r`).
+
+`tools/deck.py` wraps all of it: `deck.py clock`, `deck.py put photo.jpg /images/a.bmp --fast` (converts with Pillow), `deck.py get /screenshot.bmp out.bmp`,
+`deck.py page clock`, `deck.py can 500`, `deck.py usb msc`, `deck.py draw "Dc 000000" "Dt 20 40 3 80ff80 hello"`. It finds the gauge's own USB port first, then the Nano bridge.
+
+Source map: `gfx.c` DMA2D fills/blits, scalable text, BMP viewer, screenshot · `storage.c` SD + FatFs glue (`fatfs/`), QSPI, settings · `vitals.c` ADC + RTC ·
+`canbus.c` · `input.c` debounced buttons · `ui.c` status bar + pages · `usb_device.c` CDC/MSC switching, `usbd_storage_if.c` · `main.c` command handler and main loop.
+Untested on hardware (nothing in this list has run on the board yet): the SD 12 MHz clock, exFAT mount, QSPI 4-byte commands, MSC mode, CAN, DMA2D, buttons A/B/C.
+
+## m10: self-update over USB, video, second monitor (2026-09-18 evening, verified on hardware)
+- **Self-update, no jumper**: `python tools/deck.py flash fw/.pio/build/diagauge/firmware.bin` sends the image over USB (or J1), the gauge checks
+  length/CRC/vectors, programs itself from a routine linked into flash sector 5 (`fw/STM32F769_iap.ld` reserves it; the app lives in sectors 0-4,
+  256 KB), verifies, resets and reappears on COM17 about ten seconds later. Keep the BOOT0 jumper **off** during an update or the reset lands in the
+  ROM bootloader. If an update ever bricks the app, the J1 bootloader route still works. Three lessons cost a lot of jumper cycles: writing the flash
+  unlock keys when the flash is already unlocked (as the ROM bootloader's GO leaves it) bus-faults, so check the LOCK bit first; every helper the
+  programmer calls must be inlined; and each word written to flash needs a `__DSB()` or the next word is issued while the previous is still
+  programming (only the first two words landed). The programmer's own code in sector 5 only changes with a J1 flash.
+- **Video and second monitor**: `deck.py stream screen` mirrors the PC screen (about 10 fps), `deck.py stream clip.mp4` plays any video the PC can
+  decode, `deck.py convert clip.mp4 clip.avi` makes an 800x480 MJPEG AVI that plays from the card with `deck.py play /videos/clip.avi` (hold MAIN to
+  stop). Frames are baseline JPEG decoded by the F769's hardware codec; colour conversion is CPU (ST jpeg_utils, the F769's DMA2D has no YCbCr input)
+  in a strip pipeline through internal RAM so the SDRAM stays free for the LTDC. The `S` stats line reports LTDC FIFO underruns: any non-zero count
+  shows up as horizontal shake on the panel.
+- **Caches** are on (I-cache, D-cache with the SDRAM window write-through). Static RAM use must stay below the 128 KB DTCM: a build with 164 KB crashed
+  at boot for reasons not yet understood, so the serial and USB rings are 16 KB each.
+- Front-button wiggle for the touch hunt: `Wc<idx>[secs]` toggles one output candidate 1 s high / 1 s low (PA4 and PC6 refused).
+
+## Incident log
+- 2026-09-18: a broken jumper wire on the return path made a flash abort after the erase opcode was sent; the bootloader then consumed later traffic as parameters and ended up with readout protection level 1 (all reads/erases NACKed while GET still worked). Fixed with the bootloader's readout-unprotect (0x92): mass erase, RDP back to 0xAA, reflash. Lesson: replace suspect jumper wires, keep one held-open session per flash, and loopback-test the bridge (open with 7 data bits = internal loopback, 5 data bits = status report) before blaming firmware.
+
+## Board facts worth remembering
+- HSE 25 MHz, core at 200 MHz. Panel: LTDC RGB888, pixel clock 24 MHz, all sync polarities active-low, timings in `board.h`.
+- All LTDC pins are AF14 except **PI11 (G6) which is AF9** — with AF14 there, green wraps every 64 levels and grey turns pink.
+- Verified 2026-09-18 with 1-px checkerboard, 1-px line pairs, 256-step ramps and a full-frame photo: every pixel addressable, 24-bit colour clean.
+- Panel only lights when PA8 PA15 PC6 PC7 PC12 PC13 PD2 PD3 PD12 PD13 PE4 are driven high (done at boot). PA4 is a power-rail enable:
+  pulsing it resets the board. Backlight (TIM14_CH1, PA7) above ~70 % browns the board out on USB power.
+- Green LED PD5. Buttons PC0–PC3 (EXTI). I2C1 PB8/PB9 probably touch. SD on SDMMC2, QSPI flash on bank 1, CAN1 PA11/PA12, USB HS PB14/PB15.
