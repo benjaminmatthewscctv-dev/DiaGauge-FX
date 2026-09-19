@@ -72,6 +72,7 @@ void iap_program(const uint8_t *img, uint32_t len) {
   uint32_t nsectors = len <= 128u * 1024u ? 4 : 5;
   __disable_irq();
   SysTick->CTRL = 0;
-  SCB_CleanInvalidateDCache(); SCB_DisableDCache(); SCB_DisableICache();   // programmer reads/writes real flash, never cache lines
+  if (SCB->CCR & SCB_CCR_DC_Msk) SCB_DisableDCache();   // (disable does its own clean+invalidate) programmer must see real flash, never cache lines
+  if (SCB->CCR & SCB_CCR_IC_Msk) SCB_DisableICache();
   iap_ram((const uint32_t *)img, words, nsectors);   // executes from sector 5
 }

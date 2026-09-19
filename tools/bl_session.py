@@ -112,4 +112,11 @@ for off in range(0, len(pad), 256):
 log("verify:", "OK" if bad == 0 else f"{bad} bad chunks")
 if bad == 0 and not NO_GO:
     if cmd(0x21) == b"\x79" and addr_frame(ADDR) == b"\x79": log("GO issued: firmware running")
+    # keep listening at 8N1 for a few seconds so the firmware's boot output right after the jump is captured
+    try:
+        import time as _t
+        s.parity = serial.PARITY_NONE; s.timeout = 0.1; _t0 = _t.time(); _seen = b""
+        while _t.time() - _t0 < 6: _seen += s.read(500)
+        log("boot output after GO: " + (''.join(chr(b) if 32 <= b < 127 or b in (10, 13) else '.' for b in _seen) if _seen else "(none)"))
+    except Exception as _e: log("post-GO listen failed: %r" % (_e,))
 s.close()

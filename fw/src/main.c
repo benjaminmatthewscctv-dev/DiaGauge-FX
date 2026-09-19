@@ -69,7 +69,7 @@ static int cache_wb = 0;            // 0 = SDRAM write-through, 1 = write-back (
 static uint32_t ltdc_underruns = 0; // LTDC FIFO underruns seen (horizontal jitter on the panel)
 static void cache_sdram_mode(int wb) {
   MPU_Region_InitTypeDef r = {0};
-  SCB_CleanInvalidateDCache();
+  if (SCB->CCR & SCB_CCR_DC_Msk) SCB_CleanInvalidateDCache();   // only with the cache on: issued while it is off, this hangs this chip (since 2026-09-18 late)
   HAL_MPU_Disable();
   r.Enable = MPU_REGION_ENABLE; r.Number = MPU_REGION_NUMBER0; r.BaseAddress = SDRAM_BASE; r.Size = MPU_REGION_SIZE_32MB;
   r.AccessPermission = MPU_REGION_FULL_ACCESS; r.IsCacheable = MPU_ACCESS_CACHEABLE; r.IsShareable = MPU_ACCESS_NOT_SHAREABLE;
@@ -80,10 +80,27 @@ static void cache_sdram_mode(int wb) {
   __DSB(); __ISB();
   cache_wb = wb;
 }
+static void mark(char c);
 static void cache_init(void) {
-  cache_sdram_mode(0);
+  mark('1');
+  // (the clean-and-invalidate that used to sit here hangs the core since 2026-09-18 late evening; caches are off at reset anyway)
+  mark('2');
+  HAL_MPU_Disable();
+  mark('3');
+  MPU_Region_InitTypeDef r = {0};
+  r.Enable = MPU_REGION_ENABLE; r.Number = MPU_REGION_NUMBER0; r.BaseAddress = SDRAM_BASE; r.Size = MPU_REGION_SIZE_32MB;
+  r.AccessPermission = MPU_REGION_FULL_ACCESS; r.IsCacheable = MPU_ACCESS_CACHEABLE; r.IsShareable = MPU_ACCESS_NOT_SHAREABLE;
+  r.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE; r.TypeExtField = MPU_TEX_LEVEL0; r.SubRegionDisable = 0; r.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+  HAL_MPU_ConfigRegion(&r);
+  mark('4');
+  HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
+  mark('5');
+  __DSB(); __ISB();
+  cache_wb = 0;
   SCB_EnableICache();
+  mark('6');
   SCB_EnableDCache();
+  mark('7');
 }
 static void ltdc_poll_underrun(void) {
   if (LTDC->ISR & LTDC_ISR_FUIF) { LTDC->ICR = LTDC_ICR_CFUIF; ltdc_underruns++; }
@@ -138,6 +155,7 @@ static void uart_init(void) {
   uart1_apply(115200);
 }
 
+static void mark(char c) { while (!(USART1->ISR & USART_ISR_TXE)) {} USART1->TDR = (uint8_t)c; }
 static void say(const char *s) {
   HAL_UART_Transmit(&huart1, (const uint8_t *)s, strlen(s), 100);
   HAL_UART_Transmit(&huart3, (const uint8_t *)s, strlen(s), 100);
@@ -404,18 +422,22 @@ int main(void) {
   SCB->VTOR = FLASH_BASE;
   __DSB(); __ISB();
   HAL_Init();
-  cache_init();
   clock_init();
   SystemCoreClockUpdate();
   HAL_InitTick(0);   // highest priority: HAL timeouts must keep counting inside the USB (MSC block I/O) and CAN interrupts
   uart_init();
+  mark('A');         // boot progress letters straight to USART1 (J1): A uart, B caches, C tick, D sdram, E panel, F display, G usb, H ui
+  cache_init();
+  mark('B');
   __HAL_RCC_GPIOD_CLK_ENABLE(); __HAL_RCC_GPIOE_CLK_ENABLE();
 
   char line[160];
   HAL_Delay(300);
   snprintf(line, sizeof line, "\r\n== DiaGauge FX cyberdeck fw %s == clock %s, SYSCLK %lu Hz\r\n", FW_NAME, clk_note, (unsigned long)HAL_RCC_GetSysClockFreq());
   say(line);
+  mark('C');
   int sd = sdram_init();
+  mark('D');
   uint32_t mw = 0, mr = 0, bad = 0;
   if (sd == 0) bad = sdram_test(&mw, &mr);
   snprintf(line, sizeof line, "SDRAM %s: %lu bad words\r\n", sd == 0 ? "ok" : "FAILED", (unsigned long)bad); say(line);
@@ -428,8 +450,10 @@ int main(void) {
     out_mode(i); HAL_GPIO_WritePin(cands[i].port, cands[i].pin, GPIO_PIN_SET);
   }
   HAL_Delay(50);
+  mark('E');
   console_init();
   int di = display_init();
+  mark('F');
   int bl = backlight_init();
   backlight_set(30);
   GPIO_InitTypeDef g = {0};
@@ -452,7 +476,7 @@ int main(void) {
   { datetime_t t; if (rtc_get(&t) == 0) { rtc_format(&t, line, sizeof line, 1, 1); say("RTC "); say(line); say(rtc_valid() ? "\r\n" : " (not set)\r\n"); } }
   if (settings.can_kbps) { int r = can_init(settings.can_kbps, settings.can_normal); snprintf(line, sizeof line, "CAN1 %u kbps %s: %s\r\n", settings.can_kbps, settings.can_normal ? "normal" : "listen-only", r == 0 ? "up" : "failed"); say(line); }
   { char m[96]; touch_init(m, sizeof m); snprintf(line, sizeof line, "%s\r\n", m); say(line); }
-  MX_USB_DEVICE_Init();   // needs the 48 MHz clock from display_init's PLLSAI
+  MX_USB_DEVICE_Init();   mark('G');   // needs the 48 MHz clock from display_init's PLLSAI
   snprintf(line, sizeof line, "display %d, backlight %d, USB %s, console on USART1 + USART3 + native USB\r\n", di, bl, usb_status_text()); say(line);
   console_set_apc_handler(apc_handler);
 
@@ -463,6 +487,7 @@ int main(void) {
   console_puts("\x1b[90mserial J1 115200 8N1 or USB CDC -> this screen. VT100 subset: CR LF BS TAB FF, ESC[H J K m A-D s u, ESC c\x1b[0m\r\n");
   console_puts("\x1b[90mhost commands: ESC _ <cmd> ESC \\   (? lists them)   MAIN button: next page, hold: page action\x1b[0m\r\n\r\n");
   ui_init();
+  mark('H');
   ui_apply_backlight();
   if (settings.explore_at_boot) { ui_set_page(PAGE_TERM); explore_run(report); }
   console_puts("\x1b[36m>\x1b[0m ");
