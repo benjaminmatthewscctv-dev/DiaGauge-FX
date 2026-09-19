@@ -458,7 +458,7 @@ int main(void) {
   backlight_set(30);
   GPIO_InitTypeDef g = {0};
   g.Pin = LED_GREEN_PIN; g.Mode = GPIO_MODE_OUTPUT_PP; g.Pull = GPIO_NOPULL; g.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(LED_GREEN_GPIO, &g); HAL_GPIO_WritePin(LED_GREEN_GPIO, LED_GREEN_PIN, GPIO_PIN_SET);
+  HAL_GPIO_Init(LED_GREEN_GPIO, &g); HAL_GPIO_WritePin(LED_GREEN_GPIO, LED_GREEN_PIN, GPIO_PIN_RESET);   // active-low: LOW = green on (stock rests it low too)
   gfx_init();
 
   // storage + settings (hold MAIN at boot to ignore saved settings)

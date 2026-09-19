@@ -72,7 +72,9 @@ void iap_program(const uint8_t *img, uint32_t len) {
   uint32_t nsectors = len <= 128u * 1024u ? 4 : 5;
   __disable_irq();
   SysTick->CTRL = 0;
-  if (SCB->CCR & SCB_CCR_DC_Msk) SCB_DisableDCache();   // (disable does its own clean+invalidate) programmer must see real flash, never cache lines
-  if (SCB->CCR & SCB_CCR_IC_Msk) SCB_DisableICache();
+  // The programmer must see real flash, never cache lines. This chip hangs on a set/way clean+invalidate issued while the
+  // data cache is disabled (CMSIS SCB_DisableDCache does exactly that), so: flush while the cache is on, then just switch it off.
+  if (SCB->CCR & SCB_CCR_DC_Msk) { SCB_CleanInvalidateDCache(); __DSB(); SCB->CCR &= ~SCB_CCR_DC_Msk; __DSB(); __ISB(); }
+  if (SCB->CCR & SCB_CCR_IC_Msk) { SCB->ICIALLU = 0; __DSB(); __ISB(); SCB->CCR &= ~SCB_CCR_IC_Msk; __DSB(); __ISB(); }
   iap_ram((const uint32_t *)img, words, nsectors);   // executes from sector 5
 }
