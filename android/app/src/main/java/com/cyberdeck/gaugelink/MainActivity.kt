@@ -16,11 +16,17 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +34,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,6 +51,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -54,15 +62,22 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -88,20 +103,42 @@ class MainActivity : ComponentActivity() {
     private val actionPermission get() = "$packageName.USB_PERMISSION"
     private lateinit var usb: UsbManager
 
+    // connection
     private val state = mutableStateOf("Looking for the display…")
     private val connected = mutableStateOf(false)
     private val vitals = mutableStateOf("")
+    @Volatile private var connecting = false
+
+    // mirroring
     private val mirroring = mutableStateOf(false)
     private val mirrorStatus = mutableStateOf("")
     private val mirrorFps = mutableFloatStateOf(0f)
     private val rotate = mutableStateOf(false)
+    private val scale = mutableStateOf(Frames.ScaleMode.FILL)
     private val fps = mutableFloatStateOf(6f)
+
+    // second screen
+    private val second = mutableStateOf(false)
+    private val secondStatus = mutableStateOf("")
+    private val secondFps = mutableFloatStateOf(0f)
+    private val secondTitle = mutableStateOf("")
+    private val secondPreview = mutableStateOf<ImageBitmap?>(null)
+    private val address = mutableStateOf("")
+    private val typing = mutableStateOf("")
+    private val zoom = mutableFloatStateOf(110f)
+
+    // display controls
     private val backlight = mutableFloatStateOf(3f)
     private val limitBrightness = mutableStateOf(true)
     private val cardText = mutableStateOf("Hello from my phone")
     private val command = mutableStateOf("")
     private val log = mutableStateListOf<String>()
-    @Volatile private var connecting = false
+
+    // updates
+    private val release = mutableStateOf<Updater.Release?>(null)
+    private val updateMsg = mutableStateOf("")
+    private val updateProgress = mutableIntStateOf(-1)
+    private val updateUrl = mutableStateOf("")
 
     private val projection = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         val data = r.data
@@ -119,7 +156,7 @@ class MainActivity : ComponentActivity() {
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val dev = usbDevice(intent)
                     if (dev == null || (dev.vendorId == GaugeLink.VID && dev.productId == GaugeLink.PID)) {
-                        stopMirror(); GaugeLink.close(); connected.value = false; vitals.value = ""
+                        stopMirror(); stopSecond(); GaugeLink.close(); connected.value = false; vitals.value = ""
                         setState("Display unplugged")
                     }
                 }
@@ -132,8 +169,11 @@ class MainActivity : ComponentActivity() {
         usb = getSystemService(Context.USB_SERVICE) as UsbManager
         val filter = IntentFilter().apply { addAction(actionPermission); addAction(UsbManager.ACTION_USB_DEVICE_DETACHED) }
         ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        address.value = getPreferences(0).getString("address", "") ?: ""
+        updateUrl.value = Updater.customUrl(this)
         setContent { Screen() }
         connect()
+        if (System.currentTimeMillis() - Updater.lastCheck(this) > 6 * 3600_000L) checkUpdates(quiet = true)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -205,12 +245,14 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshVitals() = sendCommand("m", "vitals") { vitals.value = it.lines().firstOrNull { l -> l.startsWith("vitals") }?.removePrefix("vitals:")?.trim() ?: it.take(160) }
 
+    private val busyWithScreen get() = mirroring.value || second.value
+
     // ---------------------------------------------------------------- pictures
 
     private fun sendBitmap(label: String, make: () -> Bitmap) {
-        if (mirroring.value) { note("Stop mirroring first - it would cover this straight away"); return }
+        if (busyWithScreen) { note("Stop mirroring / the second screen first - it would cover this straight away"); return }
         lifecycleScope.launch(Dispatchers.IO) {
-            val frame = Frames.fit(make())
+            val frame = Frames.compose(make(), mode = scale.value)
             val jpg = Frames.jpeg(frame, 82)
             val r = GaugeLink.sendFrame(jpg)
             withContext(Dispatchers.Main) {
@@ -238,11 +280,16 @@ class MainActivity : ComponentActivity() {
 
     // ---------------------------------------------------------------- mirroring
 
-    private fun askToMirror() {
-        if (!connected.value) { note("Connect the display first"); return }
+    private fun askNotifications() {
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    private fun askToMirror() {
+        if (!connected.value) { note("Connect the display first"); return }
+        stopSecond()
+        askNotifications()
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projection.launch(mpm.createScreenCaptureIntent())
     }
@@ -252,6 +299,7 @@ class MainActivity : ComponentActivity() {
             .putExtra(MirrorService.EXTRA_CODE, code)
             .putExtra(MirrorService.EXTRA_DATA, data)
             .putExtra(MirrorService.EXTRA_ROTATE, rotate.value)
+            .putExtra(MirrorService.EXTRA_MODE, scale.value.name)
             .putExtra(MirrorService.EXTRA_FPS, fps.floatValue.toInt())
             .putExtra(MirrorService.EXTRA_QUALITY, 65)
         ContextCompat.startForegroundService(this, i)
@@ -266,16 +314,84 @@ class MainActivity : ComponentActivity() {
         note("mirroring stopped")
     }
 
+    // ---------------------------------------------------------------- second screen
+
+    private fun startSecond() {
+        if (!connected.value) { note("Connect the display first"); return }
+        stopMirror()
+        askNotifications()
+        val i = Intent(this, SecondScreenService::class.java)
+            .putExtra(SecondScreenService.EXTRA_URL, address.value.ifBlank { SecondScreenService.CLOCK_URL })
+        ContextCompat.startForegroundService(this, i)
+        second.value = true
+        note("second screen started")
+    }
+
+    private fun stopSecond() {
+        if (!second.value && !SecondScreenService.running) return
+        stopService(Intent(this, SecondScreenService::class.java))
+        second.value = false; secondPreview.value = null
+        note("second screen stopped")
+    }
+
+    private fun go(url: String) {
+        address.value = url
+        getPreferences(0).edit().putString("address", url).apply()
+        SecondScreenService.instance?.load(url) ?: startSecond()
+    }
+
+    // ---------------------------------------------------------------- updates
+
+    private fun checkUpdates(quiet: Boolean = false) {
+        Updater.setCustomUrl(this, updateUrl.value)
+        if (!quiet) updateMsg.value = "Checking deckhub…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = runCatching { Updater.check(this@MainActivity) }
+            withContext(Dispatchers.Main) {
+                result.onSuccess { r ->
+                    release.value = r
+                    updateMsg.value = if (r == null) "You have the newest version" else "Version ${r.name} is available"
+                }.onFailure { e -> if (!quiet) updateMsg.value = e.message ?: "update check failed" }
+            }
+        }
+    }
+
+    private fun installUpdate() {
+        val r = release.value ?: return
+        if (!Updater.canInstall(this)) {
+            updateMsg.value = "Allow Gauge Link to install updates, then tap Install again"
+            Updater.openInstallPermission(this); return
+        }
+        updateProgress.intValue = 0; updateMsg.value = "Downloading ${r.name}…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val apk = Updater.download(this@MainActivity, r) { p -> updateProgress.intValue = p }
+                Updater.install(this@MainActivity, apk)
+            }
+            withContext(Dispatchers.Main) {
+                updateProgress.intValue = -1
+                updateMsg.value = result.fold({ "Installing ${r.name}…" }, { it.message ?: "update failed" })
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- UI
 
     @Composable
     private fun Screen() {
         LaunchedEffect(Unit) {
             while (true) {
-                mirrorStatus.value = MirrorService.status
-                mirrorFps.floatValue = MirrorService.fps
+                MirrorService.pump?.let { mirrorStatus.value = it.status; mirrorFps.floatValue = it.fps }
                 if (mirroring.value && !MirrorService.running) mirroring.value = false
-                delay(500)
+                SecondScreenService.instance?.let { s ->
+                    secondStatus.value = s.error ?: s.pump.status
+                    secondFps.floatValue = s.pump.fps
+                    secondTitle.value = s.title.ifBlank { s.url }
+                    s.pump.preview?.let { secondPreview.value = it.asImageBitmap() }
+                }
+                if (second.value && !SecondScreenService.running) second.value = false
+                Updater.lastResult?.let { updateMsg.value = it; Updater.lastResult = null }
+                delay(if (second.value) 200 else 500)
             }
         }
         MaterialTheme(colorScheme = darkColorScheme(primary = Accent, background = Bg, surface = Panel)) {
@@ -283,12 +399,19 @@ class MainActivity : ComponentActivity() {
                 Modifier.fillMaxSize().background(Bg).verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Text("Gauge Link", color = Accent, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Gauge Link", color = Accent, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(10.dp))
+                    Text("v${BuildConfig.VERSION_NAME}", color = Dim, fontSize = 13.sp)
+                }
+                release.value?.let { UpdateBanner(it) }
                 ConnectionCard()
+                SecondScreenCard()
                 MirrorCard()
                 SendCard()
                 DisplayCard()
                 TerminalCard()
+                AppCard()
                 Spacer(Modifier.height(24.dp))
             }
         }
@@ -300,6 +423,24 @@ class MainActivity : ComponentActivity() {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(title.uppercase(), color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                 content()
+            }
+        }
+    }
+
+    @Composable
+    private fun Choice(label: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+        if (selected) Button(onClick = onClick, enabled = enabled) { Text(label) }
+        else OutlinedButton(onClick = onClick, enabled = enabled) { Text(label) }
+    }
+
+    @Composable
+    private fun UpdateBanner(r: Updater.Release) {
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF123A37)), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Update available: ${r.name}", color = Color.White, fontWeight = FontWeight.Bold)
+                if (r.notes.isNotBlank()) Text(r.notes, color = Color(0xFFB8C4D0), fontSize = 13.sp)
+                if (updateProgress.intValue >= 0) LinearProgressIndicator(progress = { updateProgress.intValue / 100f }, modifier = Modifier.fillMaxWidth())
+                Button(onClick = { installUpdate() }, enabled = updateProgress.intValue < 0) { Text("Install ${r.name}") }
             }
         }
     }
@@ -318,23 +459,115 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    private fun SecondScreenCard() = Section("Second screen") {
+        Text("The display becomes its own screen running a web browser, so your phone stays free. Tap and drag on the picture " +
+             "below to use it - the display has no touch of its own.", color = Dim, fontSize = 13.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = address.value, onValueChange = { address.value = it }, label = { Text("Web address or search") },
+                              singleLine = true, modifier = Modifier.weight(1f),
+                              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+                              keyboardActions = KeyboardActions(onGo = { if (address.value.isNotBlank()) go(address.value) }))
+            Button(onClick = { if (address.value.isNotBlank()) go(address.value) }, enabled = connected.value) { Text("Go") }
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("Clock" to SecondScreenService.CLOCK_URL, "YouTube" to "https://m.youtube.com", "Google" to "https://www.google.com",
+                   "Deck" to "http://pansie:8080").forEach { (label, u) ->
+                OutlinedButton(onClick = { go(u) }, enabled = connected.value) { Text(label) }
+            }
+        }
+        if (second.value) {
+            Text("${secondStatus.value}  ·  ${"%.1f".format(secondFps.floatValue)} fps" + (if (secondTitle.value.isNotBlank()) "  ·  ${secondTitle.value.take(40)}" else ""),
+                 fontSize = 13.sp, color = if (secondStatus.value == "live") Ok else Warn)
+            Preview()
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = { SecondScreenService.instance?.back() }) { Text("Back") }
+                OutlinedButton(onClick = { SecondScreenService.instance?.forward() }) { Text("Forward") }
+                OutlinedButton(onClick = { SecondScreenService.instance?.reload() }) { Text("Reload") }
+                OutlinedButton(onClick = { SecondScreenService.instance?.scroll(-300) }) { Text("Up") }
+                OutlinedButton(onClick = { SecondScreenService.instance?.scroll(300) }) { Text("Down") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = typing.value, onValueChange = { typing.value = it }, label = { Text("Type into the page") },
+                                  singleLine = true, modifier = Modifier.weight(1f),
+                                  keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                  keyboardActions = KeyboardActions(onSend = { SecondScreenService.instance?.let { it.type(typing.value); it.key(KeyEvent.KEYCODE_ENTER) }; typing.value = "" }))
+                Button(onClick = { SecondScreenService.instance?.type(typing.value); typing.value = "" }) { Text("Type") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { SecondScreenService.instance?.key(KeyEvent.KEYCODE_ENTER) }) { Text("Enter") }
+                OutlinedButton(onClick = { SecondScreenService.instance?.key(KeyEvent.KEYCODE_DEL) }) { Text("Backspace") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Text size: ${zoom.floatValue.toInt()}%", color = Color.White, modifier = Modifier.width(130.dp))
+                Slider(value = zoom.floatValue, onValueChange = { zoom.floatValue = it }, valueRange = 70f..200f,
+                       onValueChangeFinished = { SecondScreenService.instance?.zoom(zoom.floatValue.toInt()) }, modifier = Modifier.weight(1f))
+            }
+            Button(onClick = { stopSecond() }, colors = ButtonDefaults.buttonColors(containerColor = Bad)) { Text("Stop second screen") }
+        } else {
+            Button(onClick = { startSecond() }, enabled = connected.value) { Text("Start second screen") }
+        }
+    }
+
+    /** The second screen as the display shows it. Taps and drags here are replayed on the display at the same spot. */
+    @Composable
+    private fun Preview() {
+        val bmp = secondPreview.value
+        Box(Modifier.fillMaxWidth().aspectRatio(Frames.W / Frames.H.toFloat()).clip(RoundedCornerShape(8.dp))
+                .background(Color.Black).border(1.dp, Color(0xFF2A3442), RoundedCornerShape(8.dp))
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        fun map(o: Offset) = Offset(o.x / size.width * Frames.W, o.y / size.height * Frames.H)
+                        val down = awaitFirstDown()
+                        var last = map(down.position)
+                        SecondScreenService.instance?.touch(MotionEvent.ACTION_DOWN, last.x, last.y)
+                        down.consume()
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val c = ev.changes.firstOrNull() ?: break
+                            last = map(c.position)
+                            if (!c.pressed) break
+                            SecondScreenService.instance?.touch(MotionEvent.ACTION_MOVE, last.x, last.y)
+                            c.consume()
+                        }
+                        SecondScreenService.instance?.touch(MotionEvent.ACTION_UP, last.x, last.y)
+                    }
+                }) {
+            if (bmp != null) Image(bitmap = bmp, contentDescription = "second screen", contentScale = ContentScale.FillBounds, modifier = Modifier.fillMaxSize())
+            else Text("Starting…", color = Dim, modifier = Modifier.align(Alignment.Center))
+        }
+    }
+
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun MirrorCard() = Section("Mirror this screen") {
-        Text("Sends what is on your screen to the display. The display tops out at 8 frames a second - past that it stops " +
-             "responding until it is power-cycled, so the limit is enforced.", color = Dim, fontSize = 13.sp)
+        Text("Sends what is on your screen to the display, up to 8 frames a second (the display's limit). On Android 14 and later, " +
+             "choose \"A single app\" in the prompt to show just one app.", color = Dim, fontSize = 13.sp)
+        Text("Fit to the display", color = Color.White, fontSize = 14.sp)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Frames.ScaleMode.entries.forEach { m ->
+                Choice(m.label, scale.value == m) { scale.value = m; MirrorService.pump?.mode = m }
+            }
+        }
+        Text(when (scale.value) {
+            Frames.ScaleMode.FILL -> "Fills the whole display; the edges that don't fit are cropped."
+            Frames.ScaleMode.FIT -> "Shows everything, with black bars where the shapes differ."
+            Frames.ScaleMode.STRETCH -> "Fills the whole display by stretching the picture."
+        }, color = Dim, fontSize = 12.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(checked = rotate.value, onCheckedChange = { rotate.value = it; MirrorService.pump?.rotate = it })
+            Spacer(Modifier.width(10.dp))
+            Text("Turn sideways (a portrait phone fills more of the screen)", color = Color.White, fontSize = 14.sp)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Frames per second: ${fps.floatValue.toInt()}", color = Color.White, modifier = Modifier.width(170.dp))
             Slider(value = fps.floatValue, onValueChange = { fps.floatValue = it }, valueRange = 1f..GaugeLink.MAX_FPS.toFloat(),
                    steps = GaugeLink.MAX_FPS - 2, enabled = !mirroring.value, modifier = Modifier.weight(1f))
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(checked = rotate.value, onCheckedChange = { rotate.value = it }, enabled = !mirroring.value)
-            Spacer(Modifier.width(10.dp))
-            Text("Turn sideways (a portrait phone fills more of the screen)", color = Color.White, fontSize = 14.sp)
-        }
         if (mirroring.value) {
             Text("${mirrorStatus.value}  ·  ${"%.1f".format(mirrorFps.floatValue)} fps", fontSize = 13.sp,
-                 color = if (mirrorStatus.value.startsWith("mirroring")) Ok else Warn)
+                 color = if (mirrorStatus.value == "live") Ok else Warn)
             Button(onClick = { stopMirror() }, colors = ButtonDefaults.buttonColors(containerColor = Bad)) { Text("Stop mirroring") }
         } else {
             Button(onClick = { askToMirror() }, enabled = connected.value) { Text("Start mirroring") }
@@ -344,11 +577,11 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun SendCard() = Section("Send to the display") {
         Button(onClick = { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-               enabled = connected.value && !mirroring.value) { Text("Choose a photo") }
+               enabled = connected.value && !busyWithScreen) { Text("Choose a photo") }
         OutlinedTextField(value = cardText.value, onValueChange = { cardText.value = it }, label = { Text("Text card") },
                           modifier = Modifier.fillMaxWidth(), minLines = 2)
         Button(onClick = { val t = cardText.value; sendBitmap("text card") { Frames.textCard(t) } },
-               enabled = connected.value && !mirroring.value && cardText.value.isNotBlank()) { Text("Show text") }
+               enabled = connected.value && !busyWithScreen && cardText.value.isNotBlank()) { Text("Show text") }
     }
 
     @OptIn(ExperimentalLayoutApi::class)
@@ -357,7 +590,8 @@ class MainActivity : ComponentActivity() {
         Text("The display's own pages", color = Dim, fontSize = 13.sp)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf("Dash" to 0, "Terminal" to 1, "Images" to 2, "Clock" to 3, "CAN" to 4, "Canvas" to 5, "About" to 6).forEach { (n, i) ->
-                OutlinedButton(onClick = { sendCommand("j", "leave frame mode"); sendCommand("G$i", "page $n") }, enabled = connected.value && !mirroring.value) { Text(n) }
+                OutlinedButton(onClick = { sendCommand("j", "leave frame mode"); sendCommand("G$i", "page $n") },
+                               enabled = connected.value && !busyWithScreen) { Text(n) }
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -392,5 +626,20 @@ class MainActivity : ComponentActivity() {
             if (log.isEmpty()) Text("Replies from the display appear here.", color = Dim, fontSize = 12.sp)
             log.take(20).forEach { Text(it, color = Color(0xFFB8C4D0), fontSize = 12.sp, fontFamily = FontFamily.Monospace) }
         }
+    }
+
+    @Composable
+    private fun AppCard() = Section("App") {
+        Text("Gauge Link ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}). Updates come from deckhub over Tailscale - " +
+             "keep the Tailscale app connected to check.", color = Dim, fontSize = 13.sp)
+        if (updateMsg.value.isNotBlank()) Text(updateMsg.value, color = Color.White, fontSize = 14.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { checkUpdates() }) { Text("Check for updates") }
+            if (release.value != null) OutlinedButton(onClick = { installUpdate() }, enabled = updateProgress.intValue < 0) { Text("Install") }
+        }
+        OutlinedTextField(value = updateUrl.value, onValueChange = { updateUrl.value = it },
+                          label = { Text("Update address (blank = deckhub)") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+                          keyboardActions = KeyboardActions(onDone = { Updater.setCustomUrl(this@MainActivity, updateUrl.value) }))
     }
 }

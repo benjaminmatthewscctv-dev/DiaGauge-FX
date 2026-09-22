@@ -23,20 +23,33 @@ object Frames {
     const val W = 800
     const val H = 480
 
+    /** How a picture of a different shape is put on the 5:3 panel. */
+    enum class ScaleMode(val label: String) {
+        FILL("Fill"),          // covers the whole panel, crops what overflows - no black bars
+        FIT("Fit"),            // everything visible, black bars where the shapes differ
+        STRETCH("Stretch");    // covers the panel by distorting the picture
+    }
+
     private val filter = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
 
-    /** Scales `src` to fit the panel, centred with black bars. `rotate` turns a portrait source sideways so it fills more of the screen. */
-    fun fit(src: Bitmap, rotate: Boolean = false, reuse: Bitmap? = null): Bitmap {
+    /** Puts `src` on the panel. `rotate` turns a portrait source sideways first so it suits the landscape panel. */
+    fun compose(src: Bitmap, rotate: Boolean = false, mode: ScaleMode = ScaleMode.FILL, reuse: Bitmap? = null): Bitmap {
         val out = if (reuse != null && reuse.width == W && reuse.height == H) reuse else Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
         c.drawColor(Color.BLACK)
         val sw = if (rotate) src.height else src.width
         val sh = if (rotate) src.width else src.height
-        val s = minOf(W / sw.toFloat(), H / sh.toFloat())
+        val fx = W / sw.toFloat()
+        val fy = H / sh.toFloat()
+        val (sx, sy) = when (mode) {
+            ScaleMode.FILL -> maxOf(fx, fy).let { it to it }
+            ScaleMode.FIT -> minOf(fx, fy).let { it to it }
+            ScaleMode.STRETCH -> fx to fy
+        }
         val m = Matrix()
         if (rotate) { m.postRotate(90f); m.postTranslate(src.height.toFloat(), 0f) }
-        m.postScale(s, s)
-        m.postTranslate((W - sw * s) / 2f, (H - sh * s) / 2f)
+        m.postScale(sx, sy)
+        m.postTranslate((W - sw * sx) / 2f, (H - sh * sy) / 2f)
         c.drawBitmap(src, m, filter)
         return out
     }
