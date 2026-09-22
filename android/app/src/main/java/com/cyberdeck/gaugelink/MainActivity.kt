@@ -146,6 +146,7 @@ class MainActivity : ComponentActivity() {
     private val displayFw = mutableStateOf<Identity?>(null)
     private val fwRelease = mutableStateOf<DisplayFirmware.Release?>(null)
     private val fwSaved = mutableStateOf<String?>(null)
+    private val fwSavedCode = mutableIntStateOf(0)
     private val fwMsg = mutableStateOf("")
     private val fwProgress = mutableIntStateOf(-1)
     private val fwBusy = mutableStateOf(false)
@@ -190,7 +191,7 @@ class MainActivity : ComponentActivity() {
         updateUrl.value = Updater.customUrl(this)
         fwAuto.value = DisplayFirmware.autoUpdate(this)
         notifyOn.value = NotifyForwarder.enabled(this)
-        fwSaved.value = DisplayFirmware.cached(this)?.first?.name
+        DisplayFirmware.cached(this)?.first?.let { fwSaved.value = it.name; fwSavedCode.intValue = it.code }
         setContent { Screen() }
         connect()
         if (System.currentTimeMillis() - Updater.lastCheck(this) > 6 * 3600_000L) checkUpdates(quiet = true)
@@ -411,7 +412,7 @@ class MainActivity : ComponentActivity() {
             val bytes = runCatching { DisplayFirmware.download(this@MainActivity, rel) { p -> fwProgress.intValue = p } }
             withContext(Dispatchers.Main) {
                 fwBusy.value = false; fwProgress.intValue = -1
-                bytes.onSuccess { fwSaved.value = rel.name; flash(it, "firmware ${rel.name}", rel.code) }
+                bytes.onSuccess { fwSaved.value = rel.name; fwSavedCode.intValue = rel.code; flash(it, "firmware ${rel.name}", rel.code) }
                      .onFailure { fwMsg.value = it.message ?: "download failed" }
             }
         }
@@ -419,6 +420,9 @@ class MainActivity : ComponentActivity() {
 
     private fun flashSaved() {
         val (rel, bytes) = DisplayFirmware.cached(this) ?: run { fwMsg.value = "No firmware saved on this phone yet"; fwSaved.value = null; return }
+        val running = displayFw.value?.code ?: 0
+        // never step the display back: an older saved copy may be a build that was pulled (1.0 could not connect over USB)
+        if (rel.code < running) { fwMsg.value = "The saved copy (${rel.name}) is older than what the display runs - not sent"; return }
         flash(bytes, "saved firmware ${rel.name}", rel.code)
     }
 
@@ -794,7 +798,7 @@ class MainActivity : ComponentActivity() {
             if (rel != null && rel.code > (id?.code ?: 0))
                 Button(onClick = { installFirmware(rel) }, enabled = idle) { Text("Update to ${rel.name}") }
             OutlinedButton(onClick = { fwFile.launch(arrayOf("application/octet-stream", "*/*")) }, enabled = idle) { Text("Flash a file…") }
-            fwSaved.value?.let { OutlinedButton(onClick = { flashSaved() }, enabled = idle) { Text("Re-flash saved $it") } }
+            fwSaved.value?.takeIf { fwSavedCode.intValue >= (id?.code ?: 0) }?.let { OutlinedButton(onClick = { flashSaved() }, enabled = idle) { Text("Re-flash saved $it") } }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Switch(checked = fwAuto.value, onCheckedChange = { fwAuto.value = it; DisplayFirmware.setAutoUpdate(this@MainActivity, it) })

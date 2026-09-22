@@ -68,7 +68,7 @@ object GaugeLink {
         }
         if (inEp == null || outEp == null) { c.close(); return "The display's serial interface has no bulk endpoints" }
         comm?.let { c.claimInterface(it, true) }
-        if (!c.claimInterface(data, true)) { c.close(); return "Could not claim the display's serial interface" }
+        if (!c.claimInterface(data, true)) { c.close(); return "The display is attached but did not finish setting up its USB serial port - unplug it for a few seconds and reconnect. If it keeps happening, its firmware needs recovering over the J1 cable." }
 
         val idx = comm?.id ?: 0
         // 115200 8N1 - the firmware ignores the rate on USB, but some hosts expect line coding to be set first

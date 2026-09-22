@@ -11,6 +11,7 @@ static uint8_t tx_buf[APP_TX_SIZE];
 static volatile uint32_t rx_head = 0, rx_tail = 0;
 static volatile int port_open = 0, rx_armed = 0;
 static volatile int link_reset = 0;   // set by the USB interrupt on (re)configuration, handled by the main loop
+static volatile uint32_t rx_stale = 0; // rx_head when the link was reset: everything before it belongs to the previous host
 
 extern USBD_HandleTypeDef hUsbDevice;
 
@@ -32,22 +33,30 @@ static void rx_arm(void) {
 
 static int8_t CDC_Init(void) {
   USBD_CDC_SetTxBuffer(&hUsbDevice, tx_buf, 0);
-  // The main loop may be half-way through reading the ring, so the ring is not reset here: usb_cdc_take_reset() does it
-  // there, arms the endpoint, and lets the caller drop whatever transfer the old link was in the middle of.
-  rx_armed = 0; link_reset = 1;
+  // REQUIRED: the CDC class clears RxBuffer just before calling this and fails SET_CONFIGURATION (USBD_EMEM -> the host
+  // sees a stalled request, the port never configures, Android cannot claim it) unless a receive buffer is set here. The
+  // class then arms the OUT endpoint itself, hence rx_armed = 1.
+  USBD_CDC_SetRxBuffer(&hUsbDevice, rx_ep_buf);
+  rx_armed = 1;
+  // The main loop may be half-way through reading the ring, so the ring indices are not touched here: usb_cdc_take_reset()
+  // drops the old link's bytes there and lets the caller abandon whatever transfer the old link was in the middle of.
+  rx_stale = rx_head; link_reset = 1;
   return USBD_OK;
 }
-static int8_t CDC_DeInit(void) { port_open = 0; rx_armed = 0; link_reset = 1; return USBD_OK; }
+static int8_t CDC_DeInit(void) { port_open = 0; rx_armed = 0; rx_stale = rx_head; link_reset = 1; return USBD_OK; }
 
 int usb_cdc_take_reset(void) {
   if (!link_reset) return 0;
   __disable_irq();
-  link_reset = 0; rx_head = rx_tail = 0; rx_armed = 0;
-  rx_arm();
+  link_reset = 0;
+  // skip the previous link's leftovers, keep anything the new host has already sent (unless the reader is already past them)
+  uint32_t avail = (rx_head + APP_RX_SIZE - rx_tail) % APP_RX_SIZE, stale = (rx_stale + APP_RX_SIZE - rx_tail) % APP_RX_SIZE;
+  if (stale <= avail) rx_tail = rx_stale;
+  rx_arm();                                  // no-op while armed
   __enable_irq();
   return 1;
 }
-void usb_cdc_request_reset(void) { link_reset = 1; }
+void usb_cdc_request_reset(void) { __disable_irq(); rx_stale = rx_head; link_reset = 1; __enable_irq(); }
 
 static int8_t CDC_Control(uint8_t cmd, uint8_t *pbuf, uint16_t length) {
   (void)pbuf; (void)length;
