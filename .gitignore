@@ -2,3 +2,5 @@ fw/.pio/
 __pycache__/
 *.pyc
 tools/uart_bridge/build/
+release/
+tools/touch_probe_nano/build/

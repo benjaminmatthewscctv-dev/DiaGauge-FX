@@ -10,6 +10,7 @@ static uint8_t tx_buf[APP_TX_SIZE];
 #define rx_ring ((volatile uint8_t *)(0xC0000000u + 26u * 1024u * 1024u))   // SDRAM +26 MB (CPU-only access, cache-coherent)
 static volatile uint32_t rx_head = 0, rx_tail = 0;
 static volatile int port_open = 0, rx_armed = 0;
+static volatile int link_reset = 0;   // set by the USB interrupt on (re)configuration, handled by the main loop
 
 extern USBD_HandleTypeDef hUsbDevice;
 
@@ -25,18 +26,28 @@ static uint32_t rx_free(void) { return (rx_tail + APP_RX_SIZE - rx_head - 1) % A
 // Re-arm the OUT endpoint only when a full packet fits: otherwise the host is NAKed (hardware flow control)
 static void rx_arm(void) {
   if (rx_armed || rx_free() < 2 * CDC_DATA_FS_MAX_PACKET_SIZE) return;
-  rx_armed = 1;
   USBD_CDC_SetRxBuffer(&hUsbDevice, rx_ep_buf);
-  USBD_CDC_ReceivePacket(&hUsbDevice);
+  rx_armed = USBD_CDC_ReceivePacket(&hUsbDevice) == USBD_OK;   // fails between a bus reset and SET_CONFIGURATION: stays unarmed
 }
 
 static int8_t CDC_Init(void) {
   USBD_CDC_SetTxBuffer(&hUsbDevice, tx_buf, 0);
-  rx_armed = 0; rx_head = rx_tail = 0;
-  rx_arm();
+  // The main loop may be half-way through reading the ring, so the ring is not reset here: usb_cdc_take_reset() does it
+  // there, arms the endpoint, and lets the caller drop whatever transfer the old link was in the middle of.
+  rx_armed = 0; link_reset = 1;
   return USBD_OK;
 }
-static int8_t CDC_DeInit(void) { port_open = 0; rx_armed = 0; return USBD_OK; }
+static int8_t CDC_DeInit(void) { port_open = 0; rx_armed = 0; link_reset = 1; return USBD_OK; }
+
+int usb_cdc_take_reset(void) {
+  if (!link_reset) return 0;
+  __disable_irq();
+  link_reset = 0; rx_head = rx_tail = 0; rx_armed = 0;
+  rx_arm();
+  __enable_irq();
+  return 1;
+}
+void usb_cdc_request_reset(void) { link_reset = 1; }
 
 static int8_t CDC_Control(uint8_t cmd, uint8_t *pbuf, uint16_t length) {
   (void)pbuf; (void)length;

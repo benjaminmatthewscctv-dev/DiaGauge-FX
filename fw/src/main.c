@@ -14,11 +14,12 @@
 #include "fatfs/ff.h"
 #include "video.h"
 #include "iap.h"
+#include "version.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-#define FW_NAME "m9 full suite"
+#define FW_NAME "m9 full suite, v" FW_VERSION
 
 static UART_HandleTypeDef huart1, huart3;
 static char clk_note[64] = "HSE 25 MHz";
@@ -28,7 +29,7 @@ int display_init(void); int backlight_init(void); void backlight_set(unsigned pe
 void fb_fill(uint8_t r, uint8_t g, uint8_t b); void fb_bars(void); void fb_gradient(void);
 void fb_checker(void); void fb_lines(void); void fb_ramps(void);
 int display_set_polarity(unsigned idx); int display_set_pixclk(unsigned mhz);
-void console_init(void); void console_clear(void); void console_putc(uint8_t ch); void console_puts(const char *s);
+void console_init(void); void console_reset_parser(void); void console_clear(void); void console_putc(uint8_t ch); void console_puts(const char *s);
 void console_set_apc_handler(void (*cb)(const char *));
 void explore_run(void (*cb)(const char *)); void buzz_pin(unsigned i, unsigned ms);
 void swi2c_scan_all(void (*cb)(const char *)); void swi2c_reset_hunt(void (*cb)(const char *));
@@ -192,6 +193,25 @@ static uint32_t xfer_last_rx = 0;                      // last byte time for the
 #define FRAME_MAX (2u * 1024u * 1024u)
 static uint32_t frame_pending = 0, frame_len = 0, frame_fill = 0;
 static uint32_t fw_pending = 0, fw_len = 0, fw_fill = 0, fw_crc = 0;
+static uint32_t fw_drawn = 0, fw_msg_until = 0;   // last progress redraw; when to leave an update message on screen
+
+// What an update looks like on the display itself. A phone or tablet user often has nothing else to watch, and the one moment that
+// matters - programming, when losing power would leave the board needing the J1 bootloader - has to say so plainly. The canvas page
+// never redraws on its own, so nothing paints over this while the bytes arrive.
+#define FWBAR_X 150
+#define FWBAR_Y 270
+#define FWBAR_W 500
+#define FWBAR_H 26
+static void fw_screen(const char *title, const char *detail, uint32_t col, int pct) {
+  if (ui_page() != PAGE_CANVAS) ui_set_page(PAGE_CANVAS);
+  gfx_clear(RGB(0, 0, 0));
+  gfx_text_center(150, 2, C_WHITE, GFX_TRANSPARENT, title);
+  gfx_text_center(215, 1, col, GFX_TRANSPARENT, detail);
+  if (pct >= 0) gfx_bar(FWBAR_X, FWBAR_Y, FWBAR_W, FWBAR_H, pct, C_ACCENT, C_PANEL);
+}
+static void fw_progress(uint32_t fill, uint32_t len) {
+  gfx_bar(FWBAR_X, FWBAR_Y, FWBAR_W, FWBAR_H, len ? (int)((uint64_t)fill * 100u / len) : 0, C_ACCENT, C_PANEL);
+}
 
 static void reply_src(const char *s);   // answer on the link the command came from (defined after say)
 static FIL upload_file; static int upload_open = 0;
@@ -223,11 +243,14 @@ static void upload_finish(const char *why) {
 static const char *skipsp(const char *s) { while (*s == ' ') s++; return s; }
 static uint32_t hexcol(const char **s) { char *e; uint32_t v = strtoul(*s, &e, 16); *s = e; return v & 0xFFFFFF; }
 static int nextint(const char **s) { char *e; long v = strtol(*s, &e, 10); *s = e; return (int)v; }
+// Drawing coordinates from the host: clamped so a typo cannot overflow the clipping maths or loop for minutes
+static int nextc(const char **s) { int v = nextint(s); return v < -4096 ? -4096 : v > 4096 ? 4096 : v; }
+static int nextsc(const char **s) { int v = nextint(s); return v < 1 ? 1 : v > 16 ? 16 : v; }
 
 static void help(void) {
   say("host commands (ESC _ <cmd> ESC \\):\r\n"
       "  ?            this list                  A  about/pinout summary\r\n"
-      "  G<0-6> g gg  page n / next / prev       b<0-7> backlight 0-70%  d<sec> idle dim seconds\r\n"
+      "  G<0-7> g gg  page n / next / prev       b<0-7> backlight 0-70%  d<sec> idle dim seconds\r\n"
       "  k<YYYYMMDDhhmmss> set clock   K clock   m vitals   S link stats   x save settings  Z defaults\r\n"
       "  L<dir> list   R<file> cat   F<file> download   U<file> <bytes> upload raw   E<dir> mkdir   V<file> view BMP   Y<file> screenshot\r\n"
       "  Q<hexaddr> <len> QSPI hex dump   q<file> QSPI -> SD backup (64 MB)   N<dir> image folder\r\n"
@@ -236,6 +259,8 @@ static void help(void) {
       "  M usb mass-storage   Mc usb serial   Mb boot as drive on/off   I raw 800x480 BGR image   T1-5 patterns\r\n"
       "  J<len> JPEG frame (video / 2nd monitor, ack '.')   P<file> play MJPEG AVI   p stop   j leave video page\r\n"
       "  w<len> <crc32hex> firmware self-update (image follows; verified, programmed from RAM, then reset)\r\n"
+      "  H identify: one machine-readable line with the firmware version, build and limits\r\n"
+      "  O<text> notice in the status bar for 3 s, without leaving the page (dash, terminal, clock, CAN, about)\r\n"
       "  B<1|2|4|9> baud 115200/230400/460800/921600   e explorer   i/r soft-I2C hunts   t/u/X touch   z<idx> tone\r\n"
       "  s SDRAM test   h<idx>/l<idx> drive output pin   p/P PA4 high/low   v<hex> polarity   f<0-9> pixel clock\r\n");
 }
@@ -249,6 +274,11 @@ static void apc_handler(const char *cmd) {
   const char *a = cmd + 1;
   switch (c) {
   case '?': help(); break;
+  case 'O': if (*a) ui_toast(a); break;   // quiet on purpose: phones forward every notification with this
+  case 'H':  // identity for tools and the phone app. key=value fields; `built` is last because the compiler's date contains spaces
+    snprintf(line, sizeof line, "hello DiaGauge-FX fw=%s code=%d proto=1 max=%lu panel=%dx%d built=%s %s\r\n",
+             FW_VERSION, FW_VERSION_CODE, (unsigned long)IAP_MAX_LEN, LCD_W, LCD_H, __DATE__, __TIME__);
+    say(line); break;
   case 'A': ui_set_page(PAGE_ABOUT); say("about page shown\r\n"); break;
   case 'G': if (*a >= '0' && *a < '0' + PAGE_COUNT) { ui_set_page(*a - '0'); snprintf(line, sizeof line, "page -> %s\r\n", ui_page_name(ui_page())); say(line); } break;
   case 'g': if (*a == 'g') ui_prev_page(); else ui_next_page(); snprintf(line, sizeof line, "page -> %s\r\n", ui_page_name(ui_page())); say(line); break;
@@ -323,12 +353,12 @@ static void apc_handler(const char *cmd) {
     const char *s = skipsp(a + 1);
     switch (*a) {
       case 'c': gfx_clear(hexcol(&s)); break;
-      case 'r': { int x = nextint(&s), y = nextint(&s), w = nextint(&s), h = nextint(&s); s = skipsp(s); gfx_fill(x, y, w, h, hexcol(&s)); } break;
-      case 'o': { int x = nextint(&s), y = nextint(&s), w = nextint(&s), h = nextint(&s); s = skipsp(s); gfx_rect(x, y, w, h, hexcol(&s)); } break;
-      case 'l': { int x0 = nextint(&s), y0 = nextint(&s), x1 = nextint(&s), y1 = nextint(&s); s = skipsp(s); gfx_line(x0, y0, x1, y1, hexcol(&s)); } break;
-      case 't': { int x = nextint(&s), y = nextint(&s), sc = nextint(&s); s = skipsp(s); uint32_t col = hexcol(&s); s = skipsp(s); gfx_text(x, y, sc, col, GFX_TRANSPARENT, s); } break;
-      case 'T': { int x = nextint(&s), y = nextint(&s), sc = nextint(&s); s = skipsp(s); uint32_t col = hexcol(&s); s = skipsp(s); uint32_t bgc = hexcol(&s); s = skipsp(s); gfx_text(x, y, sc, col, bgc, s); } break;
-      case 'b': { int x = nextint(&s), y = nextint(&s), w = nextint(&s), h = nextint(&s), pct = nextint(&s); s = skipsp(s); gfx_bar(x, y, w, h, pct, hexcol(&s), C_PANEL); } break;
+      case 'r': { int x = nextc(&s), y = nextc(&s), w = nextc(&s), h = nextc(&s); s = skipsp(s); gfx_fill(x, y, w, h, hexcol(&s)); } break;
+      case 'o': { int x = nextc(&s), y = nextc(&s), w = nextc(&s), h = nextc(&s); s = skipsp(s); gfx_rect(x, y, w, h, hexcol(&s)); } break;
+      case 'l': { int x0 = nextc(&s), y0 = nextc(&s), x1 = nextc(&s), y1 = nextc(&s); s = skipsp(s); gfx_line(x0, y0, x1, y1, hexcol(&s)); } break;
+      case 't': { int x = nextc(&s), y = nextc(&s), sc = nextsc(&s); s = skipsp(s); uint32_t col = hexcol(&s); s = skipsp(s); gfx_text(x, y, sc, col, GFX_TRANSPARENT, s); } break;
+      case 'T': { int x = nextc(&s), y = nextc(&s), sc = nextsc(&s); s = skipsp(s); uint32_t col = hexcol(&s); s = skipsp(s); uint32_t bgc = hexcol(&s); s = skipsp(s); gfx_text(x, y, sc, col, bgc, s); } break;
+      case 'b': { int x = nextc(&s), y = nextc(&s), w = nextc(&s), h = nextc(&s), pct = nextint(&s); s = skipsp(s); gfx_bar(x, y, w, h, pct, hexcol(&s), C_PANEL); } break;
       default: say("draw: Dc Dr Do Dl Dt DT Db\r\n"); break;
     }
   } break;
@@ -337,7 +367,7 @@ static void apc_handler(const char *cmd) {
     else if (*a == 'c') { say("USB -> serial console (re-enumerating)\r\n"); usb_set_mode(USB_MODE_CDC); }
     else { say("USB -> mass storage: the SD card appears as a drive on the host; send Mc (over J1) to return\r\n"); usb_set_mode(USB_MODE_MSC); ui_toast("USB: SD card exposed as a drive"); }
     break;
-  case 'I': if (ui_page() != PAGE_CANVAS) ui_set_page(PAGE_CANVAS); image_pending = (uint32_t)LCD_W * LCD_H * 3; say("image: send 1152000 raw B,G,R bytes\r\n"); break;
+  case 'I': if (ui_page() != PAGE_CANVAS) ui_set_page(PAGE_CANVAS); image_pending = (uint32_t)LCD_W * LCD_H * 3; xfer_last_rx = HAL_GetTick(); say("image: send 1152000 raw B,G,R bytes\r\n"); break;
   case 'T': if (ui_page() != PAGE_CANVAS) ui_set_page(PAGE_CANVAS);
     switch (*a) { case '1': fb_checker(); break; case '2': fb_lines(); break; case '3': fb_ramps(); break; case '4': fb_gradient(); break; default: fb_bars(); break; }
     snprintf(line, sizeof line, "pattern %c drawn\r\n", *a); say(line); break;
@@ -351,7 +381,7 @@ static void apc_handler(const char *cmd) {
   case 'X': if (a[0] && a[1]) { int bus = a[0] == '6' ? 6 : 4; int cs = cand_index(a[1]);
       for (int k = 0; k < 40 && cs >= 0; k++) { uint16_t x, y, z; if (spi_touch_read(bus, (unsigned)cs, &x, &y, &z) == 0) { snprintf(line, sizeof line, "SPI%d cs=%s X=%u Y=%u Z1=%u\r\n", bus, cands[cs].name, x, y, z); say(line); } HAL_Delay(100); } } break;
   case 'z': { int j = cand_index(*a); if (j >= 0) { snprintf(line, sizeof line, "tone on %s\r\n", cands[j].name); say(line); buzz_pin((unsigned)j, 400); } } break;
-  case 's': { uint32_t mw, mr; uint32_t bad = sdram_test(&mw, &mr); snprintf(line, sizeof line, "SDRAM test: %lu bad, w %lu ms, r %lu ms\r\n", (unsigned long)bad, (unsigned long)mw, (unsigned long)mr); say(line); ui_set_page(ui_page()); } break;
+  case 's': { uint32_t mw, mr; uint32_t bad = sdram_test(&mw, &mr); usb_cdc_request_reset(); snprintf(line, sizeof line, "SDRAM test: %lu bad, w %lu ms, r %lu ms\r\n", (unsigned long)bad, (unsigned long)mw, (unsigned long)mr); say(line); ui_set_page(ui_page()); } break;
   case 'h': case 'l': { int j = cand_index(*a); if (j >= 0 && j < (int)NCANDS) { out_mode((unsigned)j); HAL_GPIO_WritePin(cands[j].port, cands[j].pin, c == 'h' ? GPIO_PIN_SET : GPIO_PIN_RESET); snprintf(line, sizeof line, "%s held %s\r\n", cands[j].name, c == 'h' ? "HIGH" : "LOW"); say(line); } } break;
   case 'P': {   // P<file>: play an MJPEG AVI from the card
     char e[96]; if (ui_page() != PAGE_VIDEO) ui_set_page(PAGE_VIDEO);
@@ -363,18 +393,78 @@ static void apc_handler(const char *cmd) {
   case 'J': {   // J<len>: a JPEG frame follows; acknowledged with '.' (or '!' + reason) on the same link
     uint32_t len = strtoul(a, 0, 10);
     if (!len || len > FRAME_MAX) { reply_src("!bad length\n"); break; }
-    if (ui_page() != PAGE_VIDEO) { video_stop(); ui_set_page(PAGE_VIDEO); }
+    video_stop();                                   // the AVI player shares this buffer
+    if (ui_page() != PAGE_VIDEO) ui_set_page(PAGE_VIDEO);
     frame_len = frame_pending = len; frame_fill = 0; xfer_last_rx = HAL_GetTick();
   } break;
   case 'w': {   // w<len> <crc32 hex>: firmware image follows; verified, then programmed from RAM and the board resets
     const char *s = a; uint32_t len = strtoul(s, (char **)&s, 10); s = skipsp(s); uint32_t crc = strtoul(s, 0, 16);
     if (!len || len > IAP_MAX_LEN) { say("fw: w<len> <crc32hex>\r\n"); break; }
-    fw_len = fw_pending = len; fw_fill = 0; fw_crc = crc; xfer_last_rx = HAL_GetTick();
+    fw_len = fw_pending = len; fw_fill = 0; fw_crc = crc; xfer_last_rx = HAL_GetTick(); fw_drawn = 0; fw_msg_until = 0;
+    video_stop();
+    fw_screen("Updating the display", "receiving new firmware - keep the cable connected", C_TEXT, 0);
     snprintf(line, sizeof line, "fw: send %lu bytes\r\n", (unsigned long)len); say(line);
   } break;
   case 'v': { int idx = (*a >= '0' && *a <= '9') ? *a - '0' : (*a >= 'a' && *a <= 'f') ? 10 + *a - 'a' : -1; if (idx >= 0) { display_set_polarity((unsigned)idx); snprintf(line, sizeof line, "polarity %d\r\n", idx); say(line); } } break;
   case 'f': if (*a >= '0' && *a <= '9') { int mhz = display_set_pixclk(12 + 4 * (unsigned)(*a - '0')); snprintf(line, sizeof line, "pixel clock -> %d MHz\r\n", mhz); say(line); } break;
-  case 'W': if (*a == 't') {   // Wt<0|1>: touch power-on with INT (PC2) held low (0) or high (1) through the power-up, then an I2C scan
+  case 'W': if (*a == 'p') {   // Wp: panel power timeline. Lines as inputs with pull-ups; sample SCL/SDA/INT with the panel off, then after power-on
+      HAL_NVIC_DisableIRQ(EXTI2_IRQn); __HAL_RCC_GPIOB_CLK_ENABLE(); __HAL_RCC_GPIOC_CLK_ENABLE();
+      GPIO_InitTypeDef g = {0}; g.Pin = GPIO_PIN_8 | GPIO_PIN_9; g.Mode = GPIO_MODE_INPUT; g.Pull = GPIO_PULLUP; HAL_GPIO_Init(GPIOB, &g);
+      g.Pin = GPIO_PIN_2; HAL_GPIO_Init(GPIOC, &g);
+      #define LV() HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_8), HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9), HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_2)
+      out_mode(8); HAL_GPIO_WritePin(GPIOD, GPIO_PIN_2, GPIO_PIN_RESET); HAL_Delay(1500);
+      snprintf(line, sizeof line, "panel OFF 1.5 s: SCL=%d SDA=%d INT=%d\r\n", LV()); say(line);
+      HAL_GPIO_WritePin(GPIOD, GPIO_PIN_2, GPIO_PIN_SET);
+      static const uint32_t at[] = { 1, 5, 20, 50, 100, 200, 400, 800, 1500, 3000 }; uint32_t t0 = HAL_GetTick();
+      for (unsigned k = 0; k < sizeof at / sizeof at[0]; k++) { while (HAL_GetTick() - t0 < at[k]) {} snprintf(line, sizeof line, "  +%4lu ms: SCL=%d SDA=%d INT=%d\r\n", (unsigned long)at[k], LV()); say(line); }
+      #undef LV
+      { void swi2c_scan_touch(void (*)(const char *), int); swi2c_scan_touch(report, 20); }
+      break;
+    } else if (*a == 's') {   // Ws<div>: slow bit-banged scan of PB8/PB9 (div 1 = 100 kHz, 20 = 5 kHz, 100 = 1 kHz)
+      void swi2c_scan_touch(void (*)(const char *), int); int d = atoi(a + 1); if (d < 1) d = 20;
+      HAL_NVIC_DisableIRQ(EXTI2_IRQn); swi2c_scan_touch(report, d);
+      snprintf(line, sizeof line, "INT(PC2)=%d\r\n", HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_2)); say(line);
+      break;
+    } else if (*a == 'b') {   // Wb: I2C bus recovery. Levels with our pull-ups, 16 clocks + STOP to free a stuck slave, levels again, then a scan
+      char m[200]; int i2c1_scan(char *, size_t);
+      HAL_NVIC_DisableIRQ(EXTI2_IRQn);
+      __HAL_RCC_GPIOB_CLK_ENABLE();
+      GPIO_InitTypeDef g = {0}; g.Pin = GPIO_PIN_8 | GPIO_PIN_9; g.Mode = GPIO_MODE_INPUT; g.Pull = GPIO_PULLUP; HAL_GPIO_Init(GPIOB, &g);
+      HAL_Delay(2);
+      int scl0 = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_8), sda0 = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9);
+      g.Pin = GPIO_PIN_8; g.Mode = GPIO_MODE_OUTPUT_OD; g.Pull = GPIO_PULLUP; g.Speed = GPIO_SPEED_FREQ_LOW; HAL_GPIO_Init(GPIOB, &g);
+      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);
+      for (int k = 0; k < 16; k++) { HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_RESET); HAL_Delay(1); HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET); HAL_Delay(1); }
+      g.Pin = GPIO_PIN_9; HAL_GPIO_Init(GPIOB, &g);                                   // STOP: SDA low -> high while SCL high
+      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET); HAL_Delay(1); HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET); HAL_Delay(1);
+      g.Pin = GPIO_PIN_8 | GPIO_PIN_9; g.Mode = GPIO_MODE_INPUT; HAL_GPIO_Init(GPIOB, &g); HAL_Delay(2);
+      int scl1 = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_8), sda1 = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9);
+      int found = i2c1_scan(m, sizeof m);
+      snprintf(line, sizeof line, "bus: before SCL=%d SDA=%d, after 16 clocks + STOP SCL=%d SDA=%d, scan: %d device(s)%s\r\n", scl0, sda0, scl1, sda1, found, found > 0 ? m : "");
+      report(line);
+      touch_init(m, sizeof m); snprintf(line, sizeof line, "%s\r\n", m); say(line);
+      break;
+    } else if (*a == 'x') {   // Wx: release the touch bus so an external probe (Nano on J4 pins 2/3/6) can own it; Wx1 = take it back
+      if (a[1] == '1') { char m[96]; touch_init(m, sizeof m); snprintf(line, sizeof line, "touch bus re-taken: %s\r\n", m); say(line); break; }
+      HAL_NVIC_DisableIRQ(EXTI2_IRQn);
+      GPIO_InitTypeDef g = {0}; g.Pin = GPIO_PIN_8 | GPIO_PIN_9; g.Mode = GPIO_MODE_INPUT; g.Pull = GPIO_NOPULL; HAL_GPIO_Init(GPIOB, &g);
+      g.Pin = GPIO_PIN_2; HAL_GPIO_Init(GPIOC, &g);
+      say("touch bus released: PB8/PB9/PC2 are high-impedance inputs, panel power (PD2) stays on. Probe J4 pins 2 (SCL) 3 (SDA) 6 (GND) externally.\r\n");
+      break;
+    } else if (*a == 'r') {   // Wr: reset window. Panel power-cycled, then the bus is watched for 40 s while the user grounds J4 pin 4 (RESET) by hand
+      int touch_identify(char *, size_t); char m[200];
+      out_mode(8); HAL_GPIO_WritePin(GPIOD, GPIO_PIN_2, GPIO_PIN_RESET); HAL_Delay(500); HAL_GPIO_WritePin(GPIOD, GPIO_PIN_2, GPIO_PIN_SET); HAL_Delay(300);
+      touch_init(m, sizeof m); snprintf(line, sizeof line, "reset window open for 40 s: ground J4 pin 4 for about a second, then release. before: %s\r\n", m); say(line);
+      uint32_t t0 = HAL_GetTick(); int found = 0;
+      while (HAL_GetTick() - t0 < 40000) {
+        { int r = touch_identify(m, sizeof m);
+          if (r > 0) { snprintf(line, sizeof line, "  at %lu ms: %s\r\n", (unsigned long)(HAL_GetTick() - t0), m); say(line); if (r == 1) { found = 1; break; } } }
+        if (((HAL_GetTick() - t0) % 5000) < 260) { snprintf(line, sizeof line, "  %lu s: INT(PC2)=%d, still no answer\r\n", (unsigned long)((HAL_GetTick() - t0) / 1000), HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_2)); say(line); }
+        HAL_Delay(250);
+      }
+      if (!found) say("reset window closed: no answer at 0x55 at any point\r\n");
+      break;
+    } else if (*a == 't') {   // Wt<0|1>: touch power-on with INT (PC2) held low (0) or high (1) through the power-up, then an I2C scan
       int high = a[1] == '1'; char list[96]; int i2c1_scan(char *, size_t);
       __HAL_RCC_GPIOC_CLK_ENABLE(); __HAL_RCC_GPIOD_CLK_ENABLE();
       HAL_NVIC_DisableIRQ(EXTI2_IRQn);
@@ -506,6 +596,13 @@ int main(void) {
     while (input_poll(&ev)) ui_button(&ev);
     if (HAL_GetTick() - last_sdpoll > 500) { last_sdpoll = HAL_GetTick(); if (usb_mode() != USB_MODE_MSC && !upload_open) sd_poll(); }
     { static uint32_t last_t = 0; if (touch_present() && (touch_irq_take() || HAL_GetTick() - last_t > 20)) { last_t = HAL_GetTick(); uint16_t tx, ty; int r = touch_read(&tx, &ty); if (r == 1) { ui_activity(); touch_cursor_update(tx, ty); snprintf(line, sizeof line, "touch %u,%u\r\n", tx, ty); say(line); } } }
+    if (usb_cdc_take_reset()) {             // the host went away and came back: nothing half-received belongs to the new link
+      if (frame_pending || fw_pending || image_pending || upload_pending) say("link reset: dropped a half-received transfer\r\n");
+      frame_pending = 0; image_pending = 0; img_off = 0;
+      if (fw_pending) { fw_pending = 0; fw_screen("Update cancelled", "the USB link dropped part-way - nothing was changed", C_WARN, -1); fw_msg_until = HAL_GetTick() + 5000; }
+      if (upload_pending) upload_finish("aborted: USB link dropped");
+      console_reset_parser();
+    }
     if (pending_baud) {                     // let the ack drain, then switch
       HAL_Delay(20); uint32_t b = pending_baud; pending_baud = 0; uart1_apply(b);
       rx_head = rx_tail = 0;
@@ -513,7 +610,7 @@ int main(void) {
     if (image_pending) {
       uint8_t ch;
       if (getkey(&ch)) { fb[img_off++] = ch; xfer_last_rx = HAL_GetTick(); if (--image_pending == 0) { snprintf(line, sizeof line, "image complete: %lu bytes, dropped %lu\r\n", (unsigned long)img_off, (unsigned long)rx_dropped); say(line); img_off = 0; } }
-      else if (img_off && HAL_GetTick() - xfer_last_rx > 5000) { snprintf(line, sizeof line, "image aborted after %lu bytes\r\n", (unsigned long)img_off); say(line); image_pending = 0; img_off = 0; }
+      else if (HAL_GetTick() - xfer_last_rx > 5000) { snprintf(line, sizeof line, "image aborted after %lu bytes\r\n", (unsigned long)img_off); say(line); image_pending = 0; img_off = 0; }
       continue;
     }
     if (frame_pending) {   // JPEG frame bytes -> decode + flip -> one-byte ack
@@ -528,17 +625,34 @@ int main(void) {
       else if (HAL_GetTick() - xfer_last_rx > 3000) { frame_pending = 0; reply_src("!frame timed out\n"); }
       continue;
     }
+    if (fw_msg_until && (int32_t)(HAL_GetTick() - fw_msg_until) > 0) { fw_msg_until = 0; ui_set_page(PAGE_DASH); }
     if (fw_pending) {      // firmware image bytes -> verify -> program from RAM -> reset
       uint8_t ch;
       uint32_t got = 0;
+      if (rx_tail == rx_head) {                      // nothing on J1: take the USB ring in bulk, as frames do (a byte at a time is slow)
+        uint32_t nb = usb_cdc_read_block(IAP_BUF + fw_fill, fw_pending); fw_fill += nb; fw_pending -= nb; got += nb;
+      }
       while (fw_pending && getkey(&ch)) { IAP_BUF[fw_fill++] = ch; fw_pending--; got++; }
-      if (got) xfer_last_rx = HAL_GetTick();
+      if (got) {
+        xfer_last_rx = HAL_GetTick();
+        if (HAL_GetTick() - fw_drawn >= 120) { fw_drawn = HAL_GetTick(); fw_progress(fw_fill, fw_len); }
+      }
       if (fw_pending == 0) {
+        fw_progress(fw_len, fw_len);
         char m[96]; int r = iap_check(IAP_BUF, fw_len, fw_crc, m, sizeof m);
         snprintf(line, sizeof line, "fw: %s%s\r\n", m, r == 0 ? " - programming, back in a few seconds" : " - REJECTED, nothing changed"); say(line);
-        if (r == 0) { HAL_Delay(300); ui_toast("firmware update in progress"); iap_program(IAP_BUF, fw_len); }
+        if (r == 0) {
+          // From here the old firmware is erased. The screen keeps showing this while the flash is rewritten: the LTDC scans the
+          // framebuffer on its own, and the programmer runs with interrupts off so nothing else touches it.
+          fw_screen("Updating the display", "writing firmware - DO NOT UNPLUG - back in about 10 seconds", C_WARN, 100);
+          HAL_Delay(300); iap_program(IAP_BUF, fw_len);
+        }
+        fw_screen("Update rejected", m, C_BAD, -1); fw_msg_until = HAL_GetTick() + 5000;
       }
-      else if (HAL_GetTick() - xfer_last_rx > 5000) { fw_pending = 0; say("fw: transfer timed out, nothing changed\r\n"); }
+      else if (HAL_GetTick() - xfer_last_rx > 5000) {
+        fw_pending = 0; say("fw: transfer timed out, nothing changed\r\n");
+        fw_screen("Update cancelled", "the transfer stopped part-way - nothing was changed", C_WARN, -1); fw_msg_until = HAL_GetTick() + 5000;
+      }
       continue;
     }
     if (upload_pending) {

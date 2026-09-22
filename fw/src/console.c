@@ -162,14 +162,16 @@ void console_putc(uint8_t ch) {
       else if (apclen < sizeof apc - 1) apc[apclen++] = (char)ch;
       break;
     case S_APC_ESC:
-      if (ch == '\\') { apc[apclen] = 0; if (apc_cb) apc_cb(apc); }
       st = S_NORMAL;
+      if (ch == '\\') { apc[apclen] = 0; if (apc_cb) apc_cb(apc); }
       break;
   }
   cursor_show();
 }
 
 void console_puts(const char *s) { while (*s) console_putc((uint8_t)*s++); }
+
+void console_reset_parser(void) { st = S_NORMAL; apclen = 0; }
 
 void console_init(void) {
   fg = DEFAULT_FG; bg = DEFAULT_BG; bold = 0; st = S_NORMAL;

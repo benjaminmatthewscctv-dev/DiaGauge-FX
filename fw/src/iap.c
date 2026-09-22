@@ -1,6 +1,7 @@
 // In-application update: verify, then program from RAM with the flash registers directly (no HAL, no calls).
 #include "iap.h"
 #include <stdio.h>
+#include <string.h>
 
 uint32_t iap_crc32(const uint8_t *p, uint32_t n) {
   uint32_t c = 0xFFFFFFFFu;
@@ -8,12 +9,20 @@ uint32_t iap_crc32(const uint8_t *p, uint32_t n) {
   return ~c;
 }
 
+#define IAP_APP_MAX (256u * 1024u)   // sectors 0-4: all the programmer rewrites
+#define IAP_CODE    0x08040000u     // sector 5: the programmer itself, never rewritten
+
 int iap_check(const uint8_t *img, uint32_t len, uint32_t crc, char *msg, size_t n) {
   if (len < 1024 || len > IAP_MAX_LEN) { snprintf(msg, n, "bad length %lu", (unsigned long)len); return -1; }
   uint32_t got = iap_crc32(img, len);
   if (got != crc) { snprintf(msg, n, "CRC mismatch: got %08lX, expected %08lX", (unsigned long)got, (unsigned long)crc); return -2; }
   uint32_t sp = ((const uint32_t *)img)[0], rv = ((const uint32_t *)img)[1];
-  if (sp < 0x20000000u || sp > 0x20080000u || rv < 0x08000000u || rv >= 0x08000000u + IAP_MAX_LEN || !(rv & 1)) { snprintf(msg, n, "not a firmware image (SP %08lX, reset %08lX)", (unsigned long)sp, (unsigned long)rv); return -3; }
+  if (sp < 0x20000000u || sp > 0x20080000u || rv < 0x08000000u || rv >= 0x08000000u + IAP_APP_MAX || !(rv & 1)) { snprintf(msg, n, "not a firmware image (SP %08lX, reset %08lX)", (unsigned long)sp, (unsigned long)rv); return -3; }
+  // Everything past 256 KB is the programmer's own sector. It is never written, so it must already be exactly what is in flash -
+  // otherwise the new build expects a different programmer than the one it would run with.
+  if (len > IAP_APP_MAX && memcmp(img + IAP_APP_MAX, (const void *)IAP_CODE, len - IAP_APP_MAX) != 0) {
+    snprintf(msg, n, "this build changes the updater itself - flash it once with the J1 cable"); return -4;
+  }
   snprintf(msg, n, "image ok: %lu bytes, CRC %08lX", (unsigned long)len, (unsigned long)crc);
   return 0;
 }
@@ -24,7 +33,6 @@ int iap_check(const uint8_t *img, uint32_t len, uint32_t crc, char *msg, size_t 
 // U unlocked, E per erased sector, P programming, . per 32 KB, V verified / X mismatch, D done -> reset.
 // Single-bank F76x sector map: 0-3 = 32 KB, 4 = 128 KB, 5-11 = 256 KB. Only sectors 0-4 (256 KB) are rewritten, so a
 // change to this routine itself needs one J1 bootloader flash.
-#define IAP_APP_MAX (256u * 1024u)
 static inline __attribute__((always_inline)) void tx(char c) { while (!(USART1->ISR & USART_ISR_TXE)) {} USART1->TDR = (uint8_t)c; }
 static inline __attribute__((always_inline)) void txhex(uint32_t v) {   // " xxxxxxxx" on J1, no calls
   tx(' ');

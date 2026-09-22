@@ -20,6 +20,8 @@ The display can only have one host at a time, so unplug it from the UNO Q / Pi f
 | **Choose a photo** | Any photo, EXIF rotation respected, using the same Fill / Fit / Stretch choice. |
 | **Show text** | A text card, auto-sized to fill the screen. |
 | **Display controls** | The display's own pages, backlight, set its clock from the phone, save settings. |
+| **Notifications** | Optional: each new phone notification shows for a few seconds in the display's status bar, without leaving the page it is on. Android asks once for notification access. Ongoing ones (music, navigation) are skipped. |
+| **Display firmware** | Shows which firmware the display runs and updates it from the phone: the newest build from deckhub, a `.bin` you pick, or the copy the phone kept from its last download (works with no network). Can update the display automatically whenever a new build is published. |
 | **Terminal** | Any firmware command; `?` lists them all. |
 | **Updates** | Checks deckhub over Tailscale, downloads, verifies and installs new versions. |
 
@@ -49,6 +51,28 @@ It builds the signed APK, writes `version.json` with its hash and copies both to
 
 **The signing key** is `C:\Users\Benjamin\.android\gaugelink-release.jks`, its password in `keystore.properties` (both outside git).
 Back them up: every release must be signed with this key, and if it is lost the app has to be uninstalled before a new one installs.
+
+## Updating the display's firmware
+
+The display updates itself: it takes the whole image into RAM, checks its length, CRC-32 and vector table - and that the part it will
+not rewrite (its own updater) matches what it already has - and only then rewrites its flash. So:
+
+- **Unplugging while the file is being sent is safe.** The display times out and keeps its old firmware.
+- **The ~10 seconds of writing that follow are not.** The display says so on its own screen ("DO NOT UNPLUG") and the app warns too.
+  Power lost then means recovering it once with the J1 cable (see the main README).
+- The app checks every file the same way before sending it, so a wrong file never reaches the display. After the display restarts, the
+  app reconnects, asks it for its version and says whether the update took.
+- Firmware older than 1.0 cannot report its version; the app shows that and still updates it.
+- A build that changes the display's updater itself is refused by the display ("flash it once with the J1 cable") - nothing changes.
+
+**Publishing firmware** (from this PC): bump `FW_VERSION` / `FW_VERSION_CODE` in `fw/src/version.h`, then
+
+```
+bash tools/release-firmware.sh "what changed"
+```
+
+It builds the firmware, runs the display's checks on it, and copies it with `version.json` to `deckhub:~/www/firmware/`. Phones with
+automatic updates on install it the next time they are connected to the display (or within 15 minutes if they already are).
 
 ## Built in from what we learned on the hardware
 
@@ -83,4 +107,7 @@ Requires Android 8.0 or newer and a phone that supports USB host (almost all do)
 - `MirrorService.kt` - screen capture (MediaProjection) as the foreground service Android requires for it.
 - `SecondScreenService.kt` - the private 800x480 virtual display, the browser on it, and replayed touches and typing.
 - `Updater.kt` - update check, verified download and self-install.
+- `Flasher.kt` - the display firmware update protocol, with no Android in it; `FlasherTest` runs it against a simulated display.
+- `DisplayFirmware.kt` - firmware releases from deckhub, the verified download and the copy kept on the phone.
+- `NotifyForwarder.kt` - phone notifications to the display's status bar.
 - `MainActivity.kt` - the screen.

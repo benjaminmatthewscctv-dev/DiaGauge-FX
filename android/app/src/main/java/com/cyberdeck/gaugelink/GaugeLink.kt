@@ -140,6 +140,31 @@ object GaugeLink {
         readQuietLocked(maxMs, quietMs).trim()
     }
 
+    /** The display's firmware identity (firmware 1.0 and later), or null - for older firmware, or when it is not connected. */
+    fun identify(): Identity? = Identity.parse(command("H", 1500, 200))
+
+    /**
+     * Raw access for the firmware updater, holding the lock the whole time so no frame or command can land in the middle of the
+     * image. Returns null when the display is not connected.
+     */
+    fun <T> exclusive(block: (Port) -> T): T? = synchronized(lock) {
+        val c = conn ?: return null
+        val inEp = epIn ?: return null
+        val outEp = epOut ?: return null
+        block(object : Port {
+            override fun write(data: ByteArray, off: Int, len: Int): Boolean {
+                var p = off
+                while (p < off + len) {
+                    val w = c.bulkTransfer(outEp, data, p, minOf(16384, off + len - p), 5000)
+                    if (w <= 0) return false
+                    p += w
+                }
+                return true
+            }
+            override fun read(buf: ByteArray, timeoutMs: Int): Int = maxOf(0, c.bulkTransfer(inEp, buf, buf.size, timeoutMs))
+        })
+    }
+
     data class FrameResult(val ok: Boolean, val millis: Long, val error: String? = null)
 
     /** Shows one JPEG. It must be baseline, 800x480 at most, and ideally 4:2:0 - what Bitmap.compress produces. */

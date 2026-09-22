@@ -55,6 +55,17 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- Optional: forwards phone notifications to the display's status bar. Android asks the user before it can run. -->
+        <service
+            android:name=".NotifyForwarder"
+            android:exported="true"
+            android:label="Gauge Link notifications"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".InstallResultReceiver"
             android:exported="false" />

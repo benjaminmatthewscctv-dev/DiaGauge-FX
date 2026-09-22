@@ -130,6 +130,8 @@ class MainActivity : ComponentActivity() {
     // display controls
     private val backlight = mutableFloatStateOf(3f)
     private val limitBrightness = mutableStateOf(true)
+    private val notifyOn = mutableStateOf(false)
+    private val notifyPermitted = mutableStateOf(false)
     private val cardText = mutableStateOf("Hello from my phone")
     private val command = mutableStateOf("")
     private val log = mutableStateListOf<String>()
@@ -140,12 +142,26 @@ class MainActivity : ComponentActivity() {
     private val updateProgress = mutableIntStateOf(-1)
     private val updateUrl = mutableStateOf("")
 
+    // display firmware
+    private val displayFw = mutableStateOf<Identity?>(null)
+    private val fwRelease = mutableStateOf<DisplayFirmware.Release?>(null)
+    private val fwSaved = mutableStateOf<String?>(null)
+    private val fwMsg = mutableStateOf("")
+    private val fwProgress = mutableIntStateOf(-1)
+    private val fwBusy = mutableStateOf(false)
+    private val fwAuto = mutableStateOf(false)
+    @Volatile private var fwExpect: Int? = null          // build the display should report after it restarts, when known
+    @Volatile private var fwRebooting = false
+    @Volatile private var fwSawDetach = false
+    private var lastFwCheck = System.currentTimeMillis()
+
     private val projection = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         val data = r.data
         if (r.resultCode == RESULT_OK && data != null) startMirror(r.resultCode, data) else note("Screen capture was not allowed")
     }
     private val photo = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let { sendPhoto(it) } }
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val fwFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { flashFromFile(it) } }
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -157,7 +173,8 @@ class MainActivity : ComponentActivity() {
                     val dev = usbDevice(intent)
                     if (dev == null || (dev.vendorId == GaugeLink.VID && dev.productId == GaugeLink.PID)) {
                         stopMirror(); stopSecond(); GaugeLink.close(); connected.value = false; vitals.value = ""
-                        setState("Display unplugged")
+                        if (fwRebooting || fwBusy.value) { fwSawDetach = true; setState("Display restarting with its new firmware…") }
+                        else { setState("Display unplugged"); displayFw.value = null }
                     }
                 }
             }
@@ -171,6 +188,9 @@ class MainActivity : ComponentActivity() {
         ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         address.value = getPreferences(0).getString("address", "") ?: ""
         updateUrl.value = Updater.customUrl(this)
+        fwAuto.value = DisplayFirmware.autoUpdate(this)
+        notifyOn.value = NotifyForwarder.enabled(this)
+        fwSaved.value = DisplayFirmware.cached(this)?.first?.name
         setContent { Screen() }
         connect()
         if (System.currentTimeMillis() - Updater.lastCheck(this) > 6 * 3600_000L) checkUpdates(quiet = true)
@@ -183,7 +203,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (!connected.value) connect()
+        notifyPermitted.value = NotifyForwarder.permitted(this)     // may have just been granted in system settings
+        if (!connected.value && !fwRebooting) connect()
     }
 
     override fun onDestroy() {
@@ -227,6 +248,7 @@ class MainActivity : ComponentActivity() {
                 if (dimmed) backlight.floatValue = 3f
                 note("connected")
                 refreshVitals()
+                readFirmware()
             }
         }
     }
@@ -340,6 +362,129 @@ class MainActivity : ComponentActivity() {
         SecondScreenService.instance?.load(url) ?: startSecond()
     }
 
+    // ---------------------------------------------------------------- display firmware
+
+    private fun noteLater(s: String) = runOnUiThread { note(s) }
+
+    /** Asks the display what it runs. Also where an update is confirmed: the display reports its build once it is back. */
+    private fun readFirmware() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val id = GaugeLink.identify()
+            withContext(Dispatchers.Main) {
+                displayFw.value = id
+                if (fwRebooting) {
+                    fwRebooting = false; fwBusy.value = false
+                    val want = fwExpect; fwExpect = null
+                    fwMsg.value = when {
+                        id == null -> "The display restarted but does not report a version - it is running firmware older than 1.0"
+                        want != null && id.code != want -> "The display restarted on ${id.version} (build ${id.code}), not build $want - the update did not take. Its previous firmware is intact."
+                        else -> "Display updated: now running firmware ${id.version} (build ${id.code})"
+                    }
+                    note(fwMsg.value)
+                } else if (fwAuto.value && !fwBusy.value) checkFirmware(autoInstall = true)
+            }
+        }
+    }
+
+    private fun checkFirmware(autoInstall: Boolean = false) {
+        if (!autoInstall) fwMsg.value = "Checking deckhub for display firmware…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val r = runCatching { DisplayFirmware.check(this@MainActivity) }
+            withContext(Dispatchers.Main) {
+                r.onSuccess { rel ->
+                    fwRelease.value = rel
+                    val newer = rel.code > (displayFw.value?.code ?: 0)   // firmware too old to report a build is older than any release
+                    if (!autoInstall || newer) fwMsg.value = if (newer) "Display firmware ${rel.name} is available" else "The display's firmware is up to date"
+                    if (autoInstall && newer && GaugeLink.isOpen && !fwBusy.value) {
+                        note("installing display firmware ${rel.name} automatically")
+                        installFirmware(rel)
+                    }
+                }.onFailure { e -> if (!autoInstall) fwMsg.value = e.message ?: "could not check for display firmware" }
+            }
+        }
+    }
+
+    private fun installFirmware(rel: DisplayFirmware.Release) {
+        if (fwBusy.value) return
+        fwBusy.value = true; fwProgress.intValue = 0; fwMsg.value = "Downloading firmware ${rel.name}…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val bytes = runCatching { DisplayFirmware.download(this@MainActivity, rel) { p -> fwProgress.intValue = p } }
+            withContext(Dispatchers.Main) {
+                fwBusy.value = false; fwProgress.intValue = -1
+                bytes.onSuccess { fwSaved.value = rel.name; flash(it, "firmware ${rel.name}", rel.code) }
+                     .onFailure { fwMsg.value = it.message ?: "download failed" }
+            }
+        }
+    }
+
+    private fun flashSaved() {
+        val (rel, bytes) = DisplayFirmware.cached(this) ?: run { fwMsg.value = "No firmware saved on this phone yet"; fwSaved.value = null; return }
+        flash(bytes, "saved firmware ${rel.name}", rel.code)
+    }
+
+    private fun flashFromFile(uri: Uri) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val bytes = runCatching { DisplayFirmware.read(this@MainActivity, uri) }
+            withContext(Dispatchers.Main) {
+                bytes.onSuccess { flash(it, "the chosen file", null) }.onFailure { fwMsg.value = it.message ?: "could not read that file" }
+            }
+        }
+    }
+
+    /** Sends an image to the display. The display makes the final decision; this only refuses what the display would refuse anyway. */
+    private fun flash(bytes: ByteArray, label: String, expectCode: Int?) {
+        if (fwBusy.value) return
+        FirmwareImage.problem(bytes, displayFw.value?.maxLen ?: Identity.DEFAULT_MAX)?.let { fwMsg.value = it; return }
+        if (!GaugeLink.isOpen) { fwMsg.value = "Connect the display first"; return }
+        stopMirror(); stopSecond()                                    // nothing else may talk to the display while it takes the image
+        fwBusy.value = true; fwSawDetach = false; fwProgress.intValue = 0
+        fwMsg.value = "Sending $label - the display keeps its current firmware until all of it has arrived and checked out"
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val r = GaugeLink.exclusive { port ->
+                Flasher(port) { noteLater(it) }.flash(bytes) { sent, total -> fwProgress.intValue = (sent * 100L / total).toInt() }
+            }
+            withContext(Dispatchers.Main) {
+                fwProgress.intValue = -1
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                when {
+                    r == null -> { fwBusy.value = false; fwMsg.value = "The display disconnected before the update started - nothing changed" }
+                    r.stage == Flasher.Stage.PROGRAMMING || r.mayHaveStarted -> {
+                        note("display: ${r.message}")
+                        fwExpect = expectCode
+                        fwMsg.value = "The display is writing its new firmware and will restart. DO NOT UNPLUG it for the next 10 seconds."
+                        awaitRestart()
+                    }
+                    else -> { fwBusy.value = false; fwMsg.value = r.message; note("firmware: ${r.message}") }
+                }
+            }
+        }
+    }
+
+    /** The display restarts after programming: wait for it to drop off USB and come back; readFirmware() then confirms the build. */
+    private fun awaitRestart() {
+        fwRebooting = true
+        lifecycleScope.launch {
+            GaugeLink.close(); connected.value = false
+            setState("Display restarting with its new firmware…")
+            val t0 = System.currentTimeMillis()
+            var asked = false
+            while (fwRebooting && System.currentTimeMillis() - t0 < 90_000) {
+                delay(2000)
+                // until it has dropped off USB the old device is still listed, and opening it would read the old firmware
+                if (!fwSawDetach && System.currentTimeMillis() - t0 < 25_000) continue
+                if (connected.value || connecting) continue              // readFirmware() on that connection finishes the job
+                val dev = GaugeLink.find(usb) ?: continue
+                if (usb.hasPermission(dev)) connect()
+                else if (!asked) { asked = true; connect() }             // re-enumerated: Android may ask for USB access once more
+            }
+            if (fwRebooting) {
+                fwRebooting = false; fwBusy.value = false
+                fwMsg.value = "The display has not come back after 90 s. Unplug it and plug it in again; if its screen stays dark it needs the J1 cable to recover."
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- updates
 
     private fun checkUpdates(quiet: Boolean = false) {
@@ -391,6 +536,8 @@ class MainActivity : ComponentActivity() {
                 }
                 if (second.value && !SecondScreenService.running) second.value = false
                 Updater.lastResult?.let { updateMsg.value = it; Updater.lastResult = null }
+                val now = System.currentTimeMillis()                  // publish on deckhub and a connected display follows
+                if (fwAuto.value && connected.value && !fwBusy.value && now - lastFwCheck > 15 * 60_000L) { lastFwCheck = now; checkFirmware(autoInstall = true) }
                 delay(if (second.value) 200 else 500)
             }
         }
@@ -410,6 +557,7 @@ class MainActivity : ComponentActivity() {
                 MirrorCard()
                 SendCard()
                 DisplayCard()
+                FirmwareCard()
                 TerminalCard()
                 AppCard()
                 Spacer(Modifier.height(24.dp))
@@ -589,7 +737,7 @@ class MainActivity : ComponentActivity() {
     private fun DisplayCard() = Section("Display controls") {
         Text("The display's own pages", color = Dim, fontSize = 13.sp)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("Dash" to 0, "Terminal" to 1, "Images" to 2, "Clock" to 3, "CAN" to 4, "Canvas" to 5, "About" to 6).forEach { (n, i) ->
+            listOf("Dash" to 0, "Terminal" to 1, "Images" to 2, "Clock" to 3, "CAN" to 4, "Canvas" to 5, "About" to 7).forEach { (n, i) ->
                 OutlinedButton(onClick = { sendCommand("j", "leave frame mode"); sendCommand("G$i", "page $n") },
                                enabled = connected.value && !busyWithScreen) { Text(n) }
             }
@@ -606,11 +754,56 @@ class MainActivity : ComponentActivity() {
             Spacer(Modifier.width(10.dp))
             Text("Set a safe brightness when connecting", color = Color.White, fontSize = 14.sp)
         }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(checked = notifyOn.value, onCheckedChange = { on ->
+                notifyOn.value = on; NotifyForwarder.setEnabled(this@MainActivity, on)
+                if (on && !NotifyForwarder.permitted(this@MainActivity)) startActivity(Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            })
+            Spacer(Modifier.width(10.dp))
+            Text("Show this phone's notifications in the display's status bar", color = Color.White, fontSize = 14.sp)
+        }
+        if (notifyOn.value && !notifyPermitted.value)
+            Text("Allow notification access for Gauge Link in Android's settings, then come back.", color = Warn, fontSize = 12.sp)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             OutlinedButton(onClick = { sendCommand("k" + SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date()), "set clock") }, enabled = connected.value) { Text("Set clock") }
             OutlinedButton(onClick = { sendCommand("S", "stats") }, enabled = connected.value) { Text("Link stats") }
             OutlinedButton(onClick = { sendCommand("x", "save settings") }, enabled = connected.value) { Text("Save settings") }
+            OutlinedButton(onClick = { sendCommand("OHello from Gauge Link", "notice") }, enabled = connected.value) { Text("Test notice") }
         }
+    }
+
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    private fun FirmwareCard() = Section("Display firmware") {
+        val id = displayFw.value
+        val idle = connected.value && !fwBusy.value
+        Text(when {
+                 fwRebooting -> "Restarting…"
+                 !connected.value -> "Connect the display to see which firmware it runs"
+                 id != null -> "Running ${id.version} (build ${id.code}${if (id.built.isNotEmpty()) ", built ${id.built}" else ""})"
+                 else -> "Running firmware older than 1.0 - it does not report a version"
+             }, color = Color.White, fontSize = 15.sp)
+        fwRelease.value?.let { r ->
+            Text("On deckhub: ${r.name} (build ${r.code})" + if (r.notes.isNotBlank()) " - ${r.notes}" else "", color = Dim, fontSize = 13.sp)
+        }
+        if (fwMsg.value.isNotBlank()) Text(fwMsg.value, color = if (fwMsg.value.contains("DO NOT") || fwMsg.value.contains("J1")) Warn else Color.White, fontSize = 14.sp)
+        if (fwProgress.intValue >= 0) LinearProgressIndicator(progress = { fwProgress.intValue / 100f }, modifier = Modifier.fillMaxWidth())
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton(onClick = { checkFirmware() }, enabled = !fwBusy.value) { Text("Check deckhub") }
+            val rel = fwRelease.value
+            if (rel != null && rel.code > (id?.code ?: 0))
+                Button(onClick = { installFirmware(rel) }, enabled = idle) { Text("Update to ${rel.name}") }
+            OutlinedButton(onClick = { fwFile.launch(arrayOf("application/octet-stream", "*/*")) }, enabled = idle) { Text("Flash a file…") }
+            fwSaved.value?.let { OutlinedButton(onClick = { flashSaved() }, enabled = idle) { Text("Re-flash saved $it") } }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(checked = fwAuto.value, onCheckedChange = { fwAuto.value = it; DisplayFirmware.setAutoUpdate(this@MainActivity, it) })
+            Spacer(Modifier.width(10.dp))
+            Text("Update the display automatically when a new version is published on deckhub", color = Color.White, fontSize = 14.sp)
+        }
+        Text("Unplugging while the file is being sent is safe: the display keeps its current firmware until all of it has arrived and " +
+             "checked out. Keep it connected for the ~10 s of writing that follow - losing power then means recovering it with the J1 " +
+             "cable. The last downloaded version stays on this phone, so you can re-flash without a network.", color = Dim, fontSize = 12.sp)
     }
 
     @Composable

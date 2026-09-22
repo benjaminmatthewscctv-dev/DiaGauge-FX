@@ -68,7 +68,7 @@ USBD_StatusTypeDef USBD_LL_Init(USBD_HandleTypeDef *pdev) {
   // OTG_HS has 4 KB (1024 words) of FIFO RAM
   HAL_PCDEx_SetRxFiFo(&hpcd_USB_OTG_HS, 0x200);
   HAL_PCDEx_SetTxFiFo(&hpcd_USB_OTG_HS, 0, 0x80);   // EP0
-  HAL_PCDEx_SetTxFiFo(&hpcd_USB_OTG_HS, 1, 0x174);  // CDC data IN
+  HAL_PCDEx_SetTxFiFo(&hpcd_USB_OTG_HS, 1, 0x140);  // CDC data IN
   HAL_PCDEx_SetTxFiFo(&hpcd_USB_OTG_HS, 2, 0x40);   // CDC cmd IN
   return USBD_OK;
 }

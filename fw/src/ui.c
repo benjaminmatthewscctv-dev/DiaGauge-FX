@@ -6,6 +6,7 @@
 #include "canbus.h"
 #include "usb_device.h"
 #include "video.h"
+#include "version.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -177,7 +178,7 @@ static void about_draw(void) {
     "BUTTONS: MAIN short = next page, hold = page action",
     "         A / B = previous / next item, C = page action",
     "",
-    "Built with Claude Code for BiMO, September 2026.",
+    "Built with Claude Code for BiMO. Firmware " FW_VERSION ", " __DATE__,
   };
   gfx_fill(0, STATUS_H, LCD_W, LCD_H - STATUS_H, C_BG);
   for (unsigned i = 0; i < sizeof L / sizeof L[0]; i++) gfx_text(8, 32 + (int)i * 26, 1, i == 0 ? C_ACCENT : (L[i][0] == ' ' ? C_TEXT : C_INFO), C_BG, L[i]);

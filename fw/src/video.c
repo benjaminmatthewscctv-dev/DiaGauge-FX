@@ -48,6 +48,7 @@ static DMA_HandleTypeDef hdma_in, hdma_out;
 static int dma_mode = 1;                                    // yD0 falls back to polled decoding
 static volatile uint8_t row_full[2]; static volatile uint32_t row_len[2];
 static volatile int dma_cur = 0, dma_paused = 0, decode_done = 0;
+static volatile int decoding_dma = 0;                      // the running decode's method (dma_mode can change between frames)
 void video_set_dma(int on) { dma_mode = on; }
 void DMA2_Stream3_IRQHandler(void) { HAL_DMA_IRQHandler(&hdma_in); }
 void DMA2_Stream4_IRQHandler(void) { HAL_DMA_IRQHandler(&hdma_out); }
@@ -84,6 +85,7 @@ void HAL_JPEG_InfoReadyCallback(JPEG_HandleTypeDef *h, JPEG_ConfTypeDef *i) {
 void HAL_JPEG_GetDataCallback(JPEG_HandleTypeDef *h, uint32_t consumed) {
   uint32_t done = (uint32_t)(h->pJpegInBuffPtr - in_base) + consumed;   // whole file was handed over at once
   if (done < in_total) HAL_JPEG_ConfigInputBuffer(h, (uint8_t *)in_base + done, in_total - done);
+  else HAL_JPEG_ConfigInputBuffer(h, (uint8_t *)in_base, 0);          // all given: otherwise the HAL restarts the input DMA over the whole frame
 }
 
 // Fast 4:2:0 converter for one MCU row of an 800-wide image: each chroma sample serves a 2x2 pixel block, the colour
@@ -150,7 +152,7 @@ static void process_row(uint8_t *p, uint32_t n) {
 // or pause it when both are waiting for the main loop.
 void HAL_JPEG_DataReadyCallback(JPEG_HandleTypeDef *h, uint8_t *p, uint32_t n) {
   if (use_dma2d && p == MCU_BUF) { mcu_bytes = n; HAL_JPEG_ConfigOutputBuffer(h, MCU_BUF, MCU_BUF_SIZE); return; }
-  if (!dma_mode) { process_row(p, n); HAL_JPEG_ConfigOutputBuffer(h, mcu_row, ROW_BYTES); return; }
+  if (!decoding_dma) { process_row(p, n); HAL_JPEG_ConfigOutputBuffer(h, mcu_row, ROW_BYTES); return; }
   int k = (p == mcu_rows[0]) ? 0 : 1;
   row_len[k] = n; row_full[k] = 1;
   int next = k ^ 1;
@@ -167,17 +169,18 @@ static int dma_decode(const uint8_t *jpg, uint32_t len) {
   for (;;) {
     if (row_full[proc]) {
       process_row(mcu_rows[proc], row_len[proc]);
+      // Resume inside the critical section: an end-of-conversion interrupt between clearing the pause and restarting the
+      // output DMA would finish the decode against a stale buffer and leave that DMA busy for good.
       __disable_irq();
       row_full[proc] = 0;
-      int resume = dma_paused; if (resume) { dma_paused = 0; dma_cur = proc; }
+      int resume = dma_paused; if (resume) { dma_paused = 0; dma_cur = proc; HAL_JPEG_ConfigOutputBuffer(&hjpeg, mcu_rows[proc], ROW_BYTES); HAL_JPEG_Resume(&hjpeg, JPEG_PAUSE_RESUME_OUTPUT); }
       __enable_irq();
-      if (resume) { HAL_JPEG_ConfigOutputBuffer(&hjpeg, mcu_rows[proc], ROW_BYTES); HAL_JPEG_Resume(&hjpeg, JPEG_PAUSE_RESUME_OUTPUT); }
       proc ^= 1;
       continue;
     }
     if (decode_done && !row_full[0] && !row_full[1]) return 0;
     if (had_error || too_big) return -2;
-    if (HAL_GetTick() - t0 > 500) { HAL_JPEG_Abort(&hjpeg); return -3; }
+    if (HAL_GetTick() - t0 > 500) return -3;                      // the caller resets the codec
   }
 }
 
@@ -200,6 +203,22 @@ static int dma2d_ycbcr(const uint8_t *mcu, uint32_t w, uint32_t h, uint32_t css,
 }
 void HAL_JPEG_ErrorCallback(JPEG_HandleTypeDef *h) { (void)h; had_error = 1; }
 
+// HAL_JPEG_Abort clears the decode method before it masks the codec's interrupts; a flag raised in between makes the IRQ handler
+// return without clearing it, forever (the main loop and USB starve - the display looks dead). So abort with that IRQ off.
+static void codec_abort(void) {
+  HAL_NVIC_DisableIRQ(JPEG_IRQn);
+  HAL_JPEG_Abort(&hjpeg);
+  HAL_NVIC_ClearPendingIRQ(JPEG_IRQn);
+  HAL_NVIC_EnableIRQ(JPEG_IRQn);
+}
+// After any failed decode: the HAL only clears its ERROR state and ErrorCode in HAL_JPEG_Init, and a DMA stream can be left busy.
+static void codec_reset(void) {
+  codec_abort();
+  HAL_DMA_Abort(&hdma_in); HAL_DMA_Abort(&hdma_out);
+  HAL_JPEG_DeInit(&hjpeg);
+  jpeg_up = HAL_JPEG_Init(&hjpeg) == HAL_OK;
+}
+
 void video_init(void) {
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk; DWT->LAR = 0xC5ACCE55; DWT->CYCCNT = 0; DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;   // cycle counter (M7 needs the LAR unlock)
   hjpeg.Instance = JPEG;
@@ -217,11 +236,14 @@ int video_show_jpeg(const uint8_t *jpg, uint32_t len, char *err, size_t n) {
   cyc_conv = cyc_blit = 0;
   uint32_t t0 = HAL_GetTick(), c_start = DWT->CYCCNT;
   HAL_StatusTypeDef st;
+  if (!use_dma2d && dma_mode && len <= 262140u) SCB_CleanDCache_by_Addr((uint32_t *)((uint32_t)jpg & ~31u), (int32_t)(len + 64));   // DMA reads SDRAM, not the cache
+  decoding_dma = !use_dma2d && dma_mode && len <= 262140u;
   if (use_dma2d) st = HAL_JPEG_Decode(&hjpeg, (uint8_t *)jpg, len & ~3u, MCU_BUF, MCU_BUF_SIZE, 500);
   else if (dma_mode && len <= 262140u) st = dma_decode(jpg, len) == 0 ? HAL_OK : HAL_ERROR;
   else st = HAL_JPEG_Decode(&hjpeg, (uint8_t *)jpg, len & ~3u, mcu_row, ROW_BYTES, 500);
-  if (too_big) { snprintf(err, n, "frame %lux%lu is larger than the panel", (unsigned long)info.ImageWidth, (unsigned long)info.ImageHeight); return -3; }
-  if (st != HAL_OK || had_error || !info_ok) { snprintf(err, n, "decode failed (st %d, err 0x%lX)", st, (unsigned long)hjpeg.ErrorCode); HAL_JPEG_Abort(&hjpeg); return -4; }
+  decoding_dma = 0;
+  if (too_big) { snprintf(err, n, "frame %lux%lu is larger than the panel", (unsigned long)info.ImageWidth, (unsigned long)info.ImageHeight); codec_reset(); return -3; }
+  if (st != HAL_OK || had_error || !info_ok) { snprintf(err, n, "decode failed (st %d, err 0x%lX)", st, (unsigned long)hjpeg.ErrorCode); codec_reset(); return -4; }
   const char *path = "cpu";
   if (use_dma2d && mcu_bytes) {
     uint32_t css = info.ChromaSubsampling == JPEG_420_SUBSAMPLING ? 2 : info.ChromaSubsampling == JPEG_422_SUBSAMPLING ? 1 : info.ChromaSubsampling == JPEG_444_SUBSAMPLING ? 0 : 99;
