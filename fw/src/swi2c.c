@@ -6,7 +6,8 @@
 typedef void (*report_fn)(const char *);
 
 static GPIO_TypeDef *scl_port, *sda_port; static uint16_t scl_pin, sda_pin;
-static inline void dly(void) { for (volatile int i = 0; i < 400; i++); }          // ~2 us at 200 MHz -> ~100 kHz
+static volatile int dly_n = 400;                                                   // 400 -> ~2 us at 200 MHz -> ~100 kHz
+static inline void dly(void) { for (volatile int i = 0; i < dly_n; i++); }
 static inline void scl(int v) { HAL_GPIO_WritePin(scl_port, scl_pin, v ? GPIO_PIN_SET : GPIO_PIN_RESET); }
 static inline void sda(int v) { HAL_GPIO_WritePin(sda_port, sda_pin, v ? GPIO_PIN_SET : GPIO_PIN_RESET); }
 static inline int sda_rd(void) { return HAL_GPIO_ReadPin(sda_port, sda_pin) == GPIO_PIN_SET; }
@@ -90,6 +91,25 @@ void swi2c_scan_all(report_fn out) {
     if (swi2c_read_reg(0x38, 0xA3, r, 1) == 0) { snprintf(b, sizeof b, "  0x38 reg A3 (FT chip id) = 0x%02X (0x54/0x55 = FT5x06, 0x64 = FT6x36)\r\n", r[0]); out(b); }
     if (swi2c_read_reg(0x5D, 0x81, r, 4) == 0 || swi2c_read_reg(0x14, 0x81, r, 4) == 0) { snprintf(b, sizeof b, "  Goodix product id: %c%c%c%c\r\n", r[0], r[1], r[2], r[3]); out(b); }
   }
+}
+
+// Slow scan of the touch pins only (PB8 SCL / PB9 SDA): speed_div 1 = ~100 kHz, 20 = ~5 kHz, 100 = ~1 kHz.
+// Prints the idle levels, scans all addresses, and on a hit reads the Sitronix identity registers.
+void swi2c_scan_touch(report_fn out, int speed_div) {
+  char b[200], list[96];
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  dly_n = 400 * (speed_div < 1 ? 1 : speed_div);
+  int f = scan_pair(GPIOB, GPIO_PIN_8, GPIOB, GPIO_PIN_9, list, sizeof list);
+  snprintf(b, sizeof b, "slow scan PB8/PB9 at ~%d kHz: idle SCL=%d SDA=%d, %s%s\r\n", 100 / (speed_div < 1 ? 1 : speed_div), scl_rd(), sda_rd(),
+           f > 0 ? "FOUND" : f < 0 ? "bus held low" : "nothing", f != 0 ? list : "");
+  out(b);
+  if (f > 0) {
+    uint8_t r[8] = {0};
+    if (swi2c_read_reg(0x55, 0x00, r, 7) == 0) { snprintf(b, sizeof b, "  0x55 regs 00-06: %02X %02X %02X %02X %02X %02X %02X (fw %02X, res %u x %u)\r\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[0], ((r[4] & 0x70) << 4) | r[5], ((r[4] & 0x07) << 8) | r[6]); out(b); }
+    if (swi2c_read_reg(0x55, 0x12, r, 4) == 0) { snprintf(b, sizeof b, "  0x55 reg 12-15: %02X %02X %02X %02X\r\n", r[0], r[1], r[2], r[3]); out(b); }
+  }
+  dly_n = 400;
+  GPIO_InitTypeDef g = {0}; g.Pin = GPIO_PIN_8 | GPIO_PIN_9; g.Mode = GPIO_MODE_AF_OD; g.Pull = GPIO_PULLUP; g.Speed = GPIO_SPEED_FREQ_HIGH; g.Alternate = GPIO_AF4_I2C1; HAL_GPIO_Init(GPIOB, &g);
 }
 
 typedef struct { GPIO_TypeDef *port; uint16_t pin; const char *name; } rp_t;

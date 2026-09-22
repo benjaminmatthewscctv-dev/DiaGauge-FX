@@ -41,6 +41,24 @@ int touch_init(char *msg, size_t n) {
   return touch_ok ? 0 : -2;
 }
 
+// Quick presence check plus identification (firmware version at 0x00, status 0x01, resolution at 0x04..0x06) for the reset window
+int touch_identify(char *out, size_t n) {
+  if (hi2c1t.Instance != I2C1) return -1;
+  if (HAL_I2C_IsDeviceReady(&hi2c1t, TOUCH_ADDR, 2, 10) != HAL_OK) return 0;
+  // an ACK with SDA stuck low is a shorted data line, not a chip
+  int scl = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_8), sda = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9);
+  if (!sda) { snprintf(out, n, "false ACK: SDA (J4 pin 3) is held low, SCL=%d - the wire is on the data line", scl); return 2; }
+  uint8_t r[8] = {0}, r2[8] = {0};
+  HAL_I2C_Mem_Read(&hi2c1t, TOUCH_ADDR, 0x00, I2C_MEMADD_SIZE_8BIT, r, 7, 50);
+  HAL_Delay(300);                                                       // give the firmware time to boot, then read again
+  HAL_I2C_Mem_Read(&hi2c1t, TOUCH_ADDR, 0x00, I2C_MEMADD_SIZE_8BIT, r2, 7, 50);
+  unsigned max_x = ((r2[4] & 0x70) << 4) | r2[5], max_y = ((r2[4] & 0x07) << 8) | r2[6];
+  snprintf(out, n, "ACK at 0x55 (SCL=%d SDA=%d): regs00-06 first %02X%02X%02X%02X%02X%02X%02X, after 300ms %02X%02X%02X%02X%02X%02X%02X -> fw %02X, res %u x %u",
+           scl, sda, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r2[0], r2[1], r2[2], r2[3], r2[4], r2[5], r2[6], r2[0], max_x, max_y);
+  touch_ok = (r2[0] | r2[4] | r2[5] | r2[6]) != 0;                       // only a real (non-zero) identity counts
+  return touch_ok ? 1 : 3;
+}
+
 // Sitronix report at 0x12: byte0 bit7 = valid, bits6..4 = X high nibble, bits2..0 = Y high nibble; byte1 = X low; byte2 = Y low
 int touch_read(uint16_t *x, uint16_t *y) {
   if (!touch_ok) return -1;
