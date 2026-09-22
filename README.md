@@ -103,6 +103,54 @@ Untested on hardware (nothing in this list has run on the board yet): the SD 12 
   seconds, and takes self-updates. The bridge is only needed for the J1 recovery route.
 - Front-button wiggle for the touch hunt: `Wc<idx>[secs]` toggles one output candidate 1 s high / 1 s low (PA4 and PC6 refused).
 
+## Gauge link: a Nano ESP32 built in on J1 (WiFi, programmer, recovery)
+
+`link/gauge_link` runs on an Arduino Nano ESP32 wired permanently to J1. It gives the display WiFi, and it is a programmer that
+can always put firmware back, even when the display's own firmware (or its USB) is broken.
+
+**Wiring** (GPIO numbers in brackets; the sketch is built with GPIO numbering)
+
+| Nano | Display | Why |
+|---|---|---|
+| GND | J1-2 | common ground |
+| D5 (GPIO8) | J1-4, display TX | UART in |
+| D4 (GPIO7) | J1-5, display RX | UART out |
+| D2 (GPIO5) | J1-3, BOOT0 (1 k in series) | puts the STM32 in its ROM bootloader |
+| D3 (GPIO6) | SW1's NRST pad (the one that is not ground) | resets the STM32 (only ever pulled low) |
+| VIN | display 5 V through a Schottky diode (1N5817/SS14, band towards the Nano) | power |
+
+J1-1 (the display's 3.3 V) stays unconnected - its regulator is not meant for WiFi transmit peaks. D0/D1 are avoided because the
+ESP32 prints its boot log on D1. The Nano's datasheet asks for 6-21 V on VIN; its MP2322 converter runs from the ~4.7 V this
+gives (Arduino quotes >90 % efficiency at 4.5 V), but measure the display's 5 V against J1-2 first and use a pad that reads 4.8 V or
+more. The diode keeps a PC on the Nano's USB-C from feeding the display, and the display from feeding the PC.
+
+**WiFi follows the display's USB port.** Firmware 1.1 reports on J1 every 3 s whether a program on its USB host has the serial port
+open (DTR raised: the Gauge Link app, deckd, deck.py). While one does, the link turns WiFi off (or power save:
+`gauge_link.py wifi sleep`). A charger, a power bank, or a PC with nothing open leaves WiFi on. If the display stops reporting for
+12 s (older firmware, or it is stuck) the link keeps WiFi on, so it can still be reached to fix it. The app lowers DTR when it lets
+go of the display.
+
+**Over WiFi** (`gauge-link.local`, the deck's networks and token from the shared `arduino_secrets.h`):
+
+```
+python tools/gauge_link.py status
+python tools/gauge_link.py flash fw/.pio/build/diagauge/firmware.bin     # self-update; bootloader if it cannot
+python tools/gauge_link.py recover                                       # write the kept known-good image back
+python tools/deck.py --port link:gauge-link.local info                   # any deck.py command over WiFi
+```
+
+`DECK_TOKEN` must be set in the environment. Every firmware the display is confirmed running after an update through the link is
+kept on the Nano (with the one before it); if an update leaves the display silent for a minute, the kept one is written back
+through the ROM bootloader automatically.
+
+**Over the Nano's USB-C** it is the J1 serial bridge the loose Nano used to be, so `deck.py`, `term.py` and `bl_session.py` work
+as before - and opening it with even parity (what `bl_session.py` does) now raises BOOT0 and resets the display into its
+bootloader by itself: no jumper, no power-cycling.
+
+**Build / update the link:** `bash tools/build_link.sh COMx` the first time (USB), then
+`python tools/gauge_link.py link-update link/gauge_link/build/gauge_link.ino.bin` over WiFi. The RGB LED: green = WiFi up,
+blue = WiFi off because a USB program has the display, red = flashing or a bootloader session.
+
 ## Incident log
 - 2026-09-18: a broken jumper wire on the return path made a flash abort after the erase opcode was sent; the bootloader then consumed later traffic as parameters and ended up with readout protection level 1 (all reads/erases NACKed while GET still worked). Fixed with the bootloader's readout-unprotect (0x92): mass erase, RDP back to 0xAA, reflash. Lesson: replace suspect jumper wires, keep one held-open session per flash, and loopback-test the bridge (open with 7 data bits = internal loopback, 5 data bits = status report) before blaming firmware.
 
