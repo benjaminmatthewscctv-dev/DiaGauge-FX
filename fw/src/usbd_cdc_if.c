@@ -9,7 +9,7 @@ static uint8_t rx_ep_buf[CDC_DATA_FS_MAX_PACKET_SIZE];
 static uint8_t tx_buf[APP_TX_SIZE];
 #define rx_ring ((volatile uint8_t *)(0xC0000000u + 26u * 1024u * 1024u))   // SDRAM +26 MB (CPU-only access, cache-coherent)
 static volatile uint32_t rx_head = 0, rx_tail = 0;
-static volatile int port_open = 0, rx_armed = 0;
+static volatile int port_open = 0, rx_armed = 0, host_dtr = 0;
 static volatile int link_reset = 0;   // set by the USB interrupt on (re)configuration, handled by the main loop
 static volatile uint32_t rx_stale = 0; // rx_head when the link was reset: everything before it belongs to the previous host
 
@@ -43,7 +43,7 @@ static int8_t CDC_Init(void) {
   rx_stale = rx_head; link_reset = 1;
   return USBD_OK;
 }
-static int8_t CDC_DeInit(void) { port_open = 0; rx_armed = 0; rx_stale = rx_head; link_reset = 1; return USBD_OK; }
+static int8_t CDC_DeInit(void) { port_open = 0; host_dtr = 0; rx_armed = 0; rx_stale = rx_head; link_reset = 1; return USBD_OK; }
 
 int usb_cdc_take_reset(void) {
   if (!link_reset) return 0;
@@ -62,8 +62,11 @@ static int8_t CDC_Control(uint8_t cmd, uint8_t *pbuf, uint16_t length) {
   (void)pbuf; (void)length;
   switch (cmd) {
     case CDC_SET_CONTROL_LINE_STATE:
-      // bit0 of wValue is DTR; a terminal opening the port sets it. We just mark the port live on any line-state set.
+      // Output is enabled on any line-state set (some hosts never raise DTR). DTR itself (bit 0 of wValue - the class passes
+      // the setup request as pbuf) says whether a program has the port open: the app, deckd and deck.py all raise it, a
+      // charger never enumerates, a PC with nothing open leaves it low. The WiFi link board follows it (usb_cdc_host_open).
       port_open = 1;
+      host_dtr = (((USBD_SetupReqTypedef *)pbuf)->wValue & 1u) != 0;
       break;
     default: break;
   }
@@ -120,4 +123,10 @@ int usb_cdc_write(const uint8_t *data, uint32_t len) {
     sent += chunk;
   }
   return sent;
+}
+
+// A program on the USB host has the serial port open right now: configured (not suspended - an unplugged cable shows up
+// as a suspend, there is no VBUS sensing) and DTR raised.
+int usb_cdc_host_open(void) {
+  return host_dtr && hUsbDevice.dev_state == USBD_STATE_CONFIGURED;
 }

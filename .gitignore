@@ -4,3 +4,4 @@ __pycache__/
 tools/uart_bridge/build/
 release/
 tools/touch_probe_nano/build/
+link/gauge_link/build/

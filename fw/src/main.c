@@ -53,6 +53,7 @@ void USART1_IRQHandler(void) {
     if (next != rx_tail) { rxring[rx_head] = b; rx_head = next; } else rx_dropped++;
   }
 }
+static int xfer_src = 0;  // where the binary transfer in progress (J/w/I/U) is coming from, same numbering
 static int cmd_src = 0;   // 1 = J1 UART, 2 = native USB: where the last byte came from (binary replies go back the same way)
 static int getkey(uint8_t *ch) {
   if (rx_tail != rx_head) { *ch = rxring[rx_tail]; rx_tail = (rx_tail + 1) & (RX_RING - 1); cmd_src = 1; return 1; }
@@ -272,6 +273,7 @@ static void apc_handler(const char *cmd) {
   ui_activity();
   char c = cmd[0];
   const char *a = cmd + 1;
+  if (c == 'J' || c == 'w' || c == 'I' || c == 'U') xfer_src = cmd_src;
   switch (c) {
   case '?': help(); break;
   case 'O': if (*a) ui_toast(a); break;   // quiet on purpose: phones forward every notification with this
@@ -596,12 +598,22 @@ int main(void) {
     while (input_poll(&ev)) ui_button(&ev);
     if (HAL_GetTick() - last_sdpoll > 500) { last_sdpoll = HAL_GetTick(); if (usb_mode() != USB_MODE_MSC && !upload_open) sd_poll(); }
     { static uint32_t last_t = 0; if (touch_present() && (touch_irq_take() || HAL_GetTick() - last_t > 20)) { last_t = HAL_GetTick(); uint16_t tx, ty; int r = touch_read(&tx, &ty); if (r == 1) { ui_activity(); touch_cursor_update(tx, ty); snprintf(line, sizeof line, "touch %u,%u\r\n", tx, ty); say(line); } } }
-    if (usb_cdc_take_reset()) {             // the host went away and came back: nothing half-received belongs to the new link
+    if (usb_cdc_take_reset() && xfer_src == 2) {   // the USB host went away and came back: nothing it half-sent belongs to the new
+                                                   // link (a transfer arriving on J1 - the WiFi link board - carries on)
       if (frame_pending || fw_pending || image_pending || upload_pending) say("link reset: dropped a half-received transfer\r\n");
       frame_pending = 0; image_pending = 0; img_off = 0;
       if (fw_pending) { fw_pending = 0; fw_screen("Update cancelled", "the USB link dropped part-way - nothing was changed", C_WARN, -1); fw_msg_until = HAL_GetTick() + 5000; }
       if (upload_pending) upload_finish("aborted: USB link dropped");
       console_reset_parser();
+    }
+    {   // Tell the WiFi link board on J1 whether a program on the USB host has the port open: ESC _ @usb1 ESC \ (or @usb0),
+        // on every change and every 3 s. It turns its WiFi off while this is 1. J1 only - USB hosts never see it.
+      static uint32_t last_beat = 0; static int last_host = -1;
+      int host = usb_cdc_host_open();
+      if (host != last_host || HAL_GetTick() - last_beat >= 3000) {
+        last_host = host; last_beat = HAL_GetTick();
+        HAL_UART_Transmit(&huart1, (const uint8_t *)(host ? "\x1b_@usb1\x1b\\" : "\x1b_@usb0\x1b\\"), 9, 20);
+      }
     }
     if (pending_baud) {                     // let the ack drain, then switch
       HAL_Delay(20); uint32_t b = pending_baud; pending_baud = 0; uart1_apply(b);

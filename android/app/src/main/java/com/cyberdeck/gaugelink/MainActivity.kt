@@ -210,6 +210,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(receiver) }
+        // leaving the app lets go of the display (so its WiFi link comes back), unless something still drives it in the background
+        if (isFinishing && !MirrorService.running && !SecondScreenService.running && !NotifyForwarder.enabled(this) && !fwBusy.value) GaugeLink.close()
         super.onDestroy()
     }
 

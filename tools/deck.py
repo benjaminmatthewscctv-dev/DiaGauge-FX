@@ -24,6 +24,7 @@ ESC _ <cmd> ESC \\ command, so it also works from any terminal program.
   python deck.py convert clip.mp4 clip.avi [--q=70]           make an 800x480 MJPEG AVI for the card (then put it in /videos)
   python deck.py play /videos/clip.avi | stop                 playback from the card
 Options: --port COMx  --baud 115200  --fast (switch the link to 921600 for transfers)
+         --port link:gauge-link.local   over WiFi through the gauge link inside the display (needs DECK_TOKEN in the environment)
 """
 import sys, os, time, struct, datetime, serial
 from serial.tools import list_ports
@@ -49,7 +50,15 @@ def find_port():
     sys.exit("no gauge USB port or Nano bridge found (use --port COMx)")
 
 def open_port(baud):
-    s = serial.Serial(); s.port = find_port(); s.baudrate = baud; s.timeout = 0.1
+    port = find_port()
+    if port.startswith("link:"):                                  # the gauge link's console bridge over WiFi: --port link:gauge-link.local
+        s = serial.serial_for_url("socket://%s:47820" % (port[5:] or "gauge-link.local"), timeout=3)
+        s.write(("HELLO,%s\n" % os.environ.get("DECK_TOKEN", "")).encode())
+        hello = s.readline().decode("latin-1").strip()
+        if not hello.startswith("OK"): sys.exit("gauge link refused: " + (hello or "no answer"))
+        s.timeout = 0.1; s.is_usb = True                          # TCP flow control paces it, and the link follows B commands itself
+        return s
+    s = serial.Serial(); s.port = port; s.baudrate = baud; s.timeout = 0.1
     s.dtr = True; s.rts = False; s.open(); time.sleep(0.2); s.reset_input_buffer()
     s.is_usb = any(p.device == s.port and p.vid == 0x0483 for p in list_ports.comports())   # gauge's own USB: no UART pacing needed
     return s

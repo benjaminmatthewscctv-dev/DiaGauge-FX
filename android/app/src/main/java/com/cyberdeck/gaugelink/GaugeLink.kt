@@ -86,6 +86,8 @@ object GaugeLink {
 
     private fun closeLocked() {
         val c = conn ?: return
+        // lower DTR first: the display reports "no program has the port" to the WiFi link board inside it, which turns WiFi back on
+        runCatching { c.controlTransfer(0x21, 0x22, 0x0000, commIntf?.id ?: 0, null, 0, 200) }
         runCatching { dataIntf?.let { c.releaseInterface(it) } }
         runCatching { commIntf?.let { c.releaseInterface(it) } }
         runCatching { c.close() }
