@@ -117,6 +117,7 @@ struct Filter {
   template <typename F> void flush(F &&out) { for (int i = 0; i < n; i++) out(h[i]); n = 0; }
 };
 static Filter pumpFilter, jobFilter;
+static volatile uint32_t j1Bytes = 0;                    // everything received from the display on J1, for diagnosis
 
 // ---------------------------------------------------------------- the display's reset and boot pins, and its UART
 static void nrstPulse() {
@@ -432,7 +433,7 @@ static void pump() {
   uint8_t buf[512];
   int n = DISP.available();
   while (n > 0) {
-    int r = DISP.read(buf, n > (int)sizeof buf ? sizeof buf : n); if (r <= 0) break; n -= r;
+    int r = DISP.read(buf, n > (int)sizeof buf ? sizeof buf : n); if (r <= 0) break; n -= r; j1Bytes += r;
     if (bootMode) { for (int i = 0; i < r; i++) sinkByte(buf[i]); }          // bootloader bytes are binary: no filtering
     else for (int i = 0; i < r; i++) pumpFilter.feed(buf[i], sinkByte);
   }
@@ -492,9 +493,18 @@ static String storedJson(const Stored &s) {
   if (!s.present) return "null";
   return String("{\"version\":") + jsonStr(s.version) + ",\"code\":" + s.code + ",\"size\":" + s.size + "}";
 }
+// The UART keeps a pull-up on its RX pin, which reads high with nothing attached: measure against a pull-down instead.
+static int j1Level() {
+  gpio_num_t p = (gpio_num_t)PIN_RX;
+  gpio_pullup_dis(p); gpio_pulldown_en(p); delayMicroseconds(300);
+  int v = gpio_get_level(p);
+  gpio_pulldown_dis(p); gpio_pullup_en(p);
+  return v;
+}
 static void handleStatus() {
   String j = "{\"link\":\"" LINK_VERSION "\",\"uptime_s\":" + String(millis() / 1000);
   j += ",\"wifi\":{\"ssid\":" + jsonStr(WiFi.SSID().c_str()) + ",\"ip\":\"" + WiFi.localIP().toString() + "\",\"rssi\":" + WiFi.RSSI() + ",\"when_usb_host\":\"" + (whenUsb ? "power save" : "off") + "\"}";
+  j += String(",\"j1_display_tx_level\":") + j1Level() + ",\"j1_bytes_in\":" + j1Bytes;   // idle high while the display runs
   j += String(",\"usb_host_has_port\":") + (hostNow() ? "true" : "false") + ",\"display_reports\":" + (beats ? "true" : "false");
   j += ",\"last_report_s_ago\":" + String(beats ? (millis() - lastBeat) / 1000 : -1);
   j += String(",\"owner\":\"") + ownerName() + "\",\"bootloader_session\":" + (bootMode ? "true" : "false");
