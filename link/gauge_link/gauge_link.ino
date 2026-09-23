@@ -30,6 +30,7 @@
 #include <Update.h>
 #include <Preferences.h>
 #include "driver/uart.h"
+#include "esp32-hal-tinyusb.h"
 #include "arduino_secrets.h"
 #include "types.h"
 
@@ -57,11 +58,11 @@ static const int WIFI_COUNT = sizeof wifiList / sizeof wifiList[0];
 
 // ---------------------------------------------------------------- log (shown by /status)
 static portMUX_TYPE logMux = portMUX_INITIALIZER_UNLOCKED;
-static char logLines[24][100]; static int logHead = 0, logCount = 0;
+static char logLines[24][100]; static int logHead = 0, logCount = 0; static uint32_t noteSeq = 0;   // line n lives at logLines[n % 24]
 static void note(const char *fmt, ...) {
   char b[100]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
   char t[100]; snprintf(t, sizeof t, "%5lus %s", (unsigned long)(millis() / 1000), b);
-  portENTER_CRITICAL(&logMux); strcpy(logLines[logHead], t); logHead = (logHead + 1) % 24; if (logCount < 24) logCount++; portEXIT_CRITICAL(&logMux);
+  portENTER_CRITICAL(&logMux); strcpy(logLines[logHead], t); logHead = (logHead + 1) % 24; if (logCount < 24) logCount++; noteSeq++; portEXIT_CRITICAL(&logMux);
 }
 
 // ---------------------------------------------------------------- state
@@ -312,11 +313,17 @@ static bool startJob(JobKind k, uint8_t *img, uint32_t len, const char *label) {
 
 // ---------------------------------------------------------------- USB bridge (PC on the Nano's USB-C)
 static volatile uint32_t wantBaud = 115200; static volatile uint8_t wantPar = 0; static volatile bool codingDirty = false;
+static volatile bool usbDtr = false;                         // DTR from the PC: a program has the port open
+static volatile bool diag = false;                           // PC opened at 7777 baud (or 5 data bits): print status and log, no bridging
 static uint32_t usbSeen = 0;
 static void onCdc(void *, esp_event_base_t, int32_t id, void *data) {
-  if (id != ARDUINO_USB_CDC_LINE_CODING_EVENT) return;
   arduino_usb_cdc_event_data_t *d = (arduino_usb_cdc_event_data_t *)data;
-  if (d->line_coding.bit_rate == 1200) return;               // the board's own "1200 baud touch" (enter its bootloader)
+  if (id == ARDUINO_USB_CDC_LINE_STATE_EVENT) { usbDtr = d->line_state.dtr; return; }
+  if (id != ARDUINO_USB_CDC_LINE_CODING_EVENT) return;
+  // The "1200 baud touch" that arduino-cli uses before an upload: kept by hand, because the core's own reboot triggers are off
+  if (d->line_coding.bit_rate == 1200) { usb_persist_restart(RESTART_BOOTLOADER); return; }
+  diag = d->line_coding.data_bits == 5 || d->line_coding.bit_rate == 7777;   // Windows refuses 5 data bits: 7777 baud works everywhere
+  if (diag) return;
   wantBaud = d->line_coding.bit_rate; wantPar = d->line_coding.parity; codingDirty = true;
 }
 static void usbCoding() {
@@ -432,18 +439,19 @@ static void pump() {
   pumpFilter.idle(sinkByte);
   sinkFlush();
   // PC -> display
-  if (Serial.available()) {
+  if (diag) { while (Serial.available()) Serial.read(); }
+  else if (Serial.available()) {
     usbSeen = millis();
     if (owner == OWN_TCP) dropTcp("a PC took over through the USB port");
     if (owner == OWN_NONE) { owner = OWN_USB; note("PC bridge active"); }
     int m = Serial.read(buf, sizeof buf); if (m > 0 && owner == OWN_USB) DISP.write(buf, m);
   }
-  if (owner == OWN_USB && !Serial && millis() - usbSeen > 2000) {
+  if (owner == OWN_USB && !usbDtr && millis() - usbSeen > 2000) {
     owner = OWN_NONE; note("PC bridge closed");
     if (bootMode) { bootMode = false; boot0(false); delay(5); nrstPulse(); }
     uartConfig(115200, 0);
   }
-  if (owner == OWN_NONE && Serial) { owner = OWN_USB; usbSeen = millis(); note("PC bridge active"); dropTcp(NULL); }
+  if (owner == OWN_NONE && usbDtr && !diag) { owner = OWN_USB; usbSeen = millis(); note("PC bridge active"); dropTcp(NULL); }
   // TCP -> display
   if (owner == OWN_TCP) {
     if (!tcp.connected()) { dropTcp(NULL); note("console client left"); return; }
@@ -560,13 +568,25 @@ void setup() {
   pinMode(PIN_BOOT0, OUTPUT); boot0(false);                  // BOOT0 low from the start: the display always boots its own firmware
   pinMode(PIN_NRST, INPUT);
   pinMode(LED_R, OUTPUT); pinMode(LED_G, OUTPUT); pinMode(LED_B, OUTPUT); digitalWrite(LED_R, HIGH); digitalWrite(LED_G, HIGH); digitalWrite(LED_B, HIGH);
+  // The core reboots the board into its bootloader on a DTR/RTS pattern that Windows produces just by opening and closing the
+  // port. Fine for a dev board, fatal for a serial bridge: off. (The 1200 baud upload touch is handled in onCdc.)
+  Serial.enableReboot(false);
   Serial.onEvent(ARDUINO_USB_CDC_LINE_CODING_EVENT, onCdc);
-  Serial.setTxTimeoutMs(0); Serial.setRxBufferSize(8192); Serial.begin(115200);
+  Serial.onEvent(ARDUINO_USB_CDC_LINE_STATE_EVENT, onCdc);   // the core's "connected" needs DTR and RTS; ours is DTR alone
+  Serial.setTxTimeoutMs(10); Serial.setRxBufferSize(8192); Serial.begin(115200);   // 10 ms: whole lines, but never stuck on a PC that stopped reading
   curPar = 255; uartConfig(115200, 0);
   upBuf = (uint8_t *)ps_malloc(IMG_MAX); jobBuf = (uint8_t *)ps_malloc(IMG_MAX);
   if (!upBuf || !jobBuf) note("PSRAM allocation failed: uploads disabled");
-  if (!FFat.begin(true)) note("flash storage unavailable: no known-good image");
-  loadStored();
+  // A blank storage partition has to be formatted once, which erases 9 MB and takes minutes: do that in the background so the
+  // bridge, WiFi and the display link work from the first second. Kept images simply become available when it is done.
+  if (FFat.begin(false)) loadStored();
+  else xTaskCreatePinnedToCore([](void *) {
+    note("formatting this board's storage (first start, a few minutes)");
+    bool ok = FFat.format(FFAT_WIPE_QUICK) && FFat.begin(false);
+    note(ok ? "storage ready" : "storage unavailable: no known-good image can be kept");
+    if (ok) loadStored();
+    vTaskDelete(NULL);
+  }, "fmt", 6144, NULL, 1, NULL, 0);
   prefs.begin("gaugelink", false); whenUsb = prefs.getUChar("whenUsb", 0);
   WiFi.persistent(false); WiFi.setAutoReconnect(true);
   setupHttp();
@@ -587,5 +607,19 @@ void loop() {
   static uint32_t lastId = 0;                                // learn the display's version once it talks, when nobody else is using the link
   if (!jobPending && !jobRunning && owner == OWN_NONE && beats && !dispSeen && millis() - lastId > 30000) { lastId = millis(); startJob(JOB_IDENTIFY, NULL, 0, ""); }
   led();
+  if (diag && usbDtr) {                                      // diagnostics: python -c "import serial; s=serial.Serial('COMx', 115200, bytesize=5)..."
+    static uint32_t lastDiag = 0;
+    if (millis() - lastDiag > 1000) {
+      lastDiag = millis();
+      Serial.printf("gauge-link %s  up %lus  wifi status %d  want %d  ssid[%d]=%s  ip %s  services %d  owner %s  beats %lu  host %d  job %s\r\n",
+                    LINK_VERSION, (unsigned long)(millis() / 1000), (int)WiFi.status(), (int)wifiWanted, joinIdx,
+                    joinIdx >= 0 ? wifiList[joinIdx][0] : "-", WiFi.localIP().toString().c_str(), (int)servicesUp, ownerName(),
+                    (unsigned long)beats, (int)hostNow(), jobState);
+      static uint32_t printed = 0;
+      portENTER_CRITICAL(&logMux); uint32_t seq = noteSeq; portEXIT_CRITICAL(&logMux);
+      if (seq - printed > 24) printed = seq - 24;
+      for (; printed < seq; printed++) Serial.printf("  log: %s\r\n", logLines[printed % 24]);
+    }
+  }
   delay(1);
 }
