@@ -21,7 +21,7 @@ class NotifyForwarder : NotificationListenerService() {
     private val lastByApp = HashMap<String, Long>()
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        if (!enabled(this) || !GaugeLink.isOpen) return
+        if (!enabled(this) || !Display.isOpen) return
         val n = sbn.notification
         if (sbn.isOngoing || sbn.packageName == packageName || (n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         val now = System.currentTimeMillis()
@@ -32,7 +32,7 @@ class NotifyForwarder : NotificationListenerService() {
         val title = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
         val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
         val line = text(app, title, text) ?: return
-        worker.execute { GaugeLink.command("O$line", 250, 100) }
+        worker.execute { Display.command("O$line", 250, 100) }
     }
 
     override fun onDestroy() { worker.shutdownNow(); super.onDestroy() }

@@ -15,6 +15,7 @@ The display can only have one host at a time, so unplug it from the UNO Q / Pi f
 
 | | |
 |---|---|
+| **Deckhub (WiFi)** | The gauge is normally the Pi's second screen. Under Display, pick **Deckhub (WiFi)**, enter the deck token once and tap **Take over the gauge**: mirroring, the second screen, photos, text and display controls then go to the gauge through deckhub (TCP 47830, over the deck's WiFi or Tailscale). **Release** gives it back to the Pi's desktop. Firmware updates still need the USB cable. |
 | **Second screen** | The display becomes its own 800x480 screen running a web browser, so the phone stays free for other apps. The app shows the live picture; tap and drag on it to click and scroll, and type into the page from the phone. Quick links for a clock, YouTube, Google and the deck's dashboard. |
 | **Mirror this screen** | Your phone's screen on the display, up to 8 fps. **Fill** (no black bars, edges cropped), **Fit** (everything visible) or **Stretch** - switchable while it runs. On Android 14+ pick "A single app" in the prompt to show just one app. |
 | **Choose a photo** | Any photo, EXIF rotation respected, using the same Fill / Fit / Stretch choice. |

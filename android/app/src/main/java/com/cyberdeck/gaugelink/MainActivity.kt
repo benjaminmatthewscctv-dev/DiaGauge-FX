@@ -130,6 +130,12 @@ class MainActivity : ComponentActivity() {
     // display controls
     private val backlight = mutableFloatStateOf(3f)
     private val limitBrightness = mutableStateOf(true)
+
+    // route: this phone's USB, or the gauge on deckhub (the Pi) over WiFi
+    private val route = mutableStateOf(Display.Route.USB)
+    private val deckhubToken = mutableStateOf("")
+    private val deckhubHost = mutableStateOf("")
+    private val takingOver = mutableStateOf(false)
     private val notifyOn = mutableStateOf(false)
     private val notifyPermitted = mutableStateOf(false)
     private val cardText = mutableStateOf("Hello from my phone")
@@ -189,6 +195,11 @@ class MainActivity : ComponentActivity() {
         ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         address.value = getPreferences(0).getString("address", "") ?: ""
         updateUrl.value = Updater.customUrl(this)
+        getSharedPreferences("deckhub", 0).let { p ->
+            deckhubToken.value = p.getString("token", "") ?: ""; deckhubHost.value = p.getString("host", "") ?: ""
+            route.value = if (p.getString("route", "USB") == "DECKHUB") Display.Route.DECKHUB else Display.Route.USB
+            Display.route = route.value
+        }
         fwAuto.value = DisplayFirmware.autoUpdate(this)
         notifyOn.value = NotifyForwarder.enabled(this)
         DisplayFirmware.cached(this)?.first?.let { fwSaved.value = it.name; fwSavedCode.intValue = it.code }
@@ -212,6 +223,8 @@ class MainActivity : ComponentActivity() {
         runCatching { unregisterReceiver(receiver) }
         // leaving the app lets go of the display (so its WiFi link comes back), unless something still drives it in the background
         if (isFinishing && !MirrorService.running && !SecondScreenService.running && !NotifyForwarder.enabled(this) && !fwBusy.value) GaugeLink.close()
+        // the same for deckhub: nothing left streaming, so the Pi's desktop gets the gauge back (off the main thread: it is a socket write)
+        if (isFinishing && Deckhub.isOpen && !MirrorService.running && !SecondScreenService.running) Thread { Deckhub.release() }.start()
         super.onDestroy()
     }
 
@@ -228,6 +241,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connect() {
+        if (route.value == Display.Route.DECKHUB) return            // deckhub is taken over on purpose, with its own button
         if (GaugeLink.isOpen) { connected.value = true; return }
         if (connecting) return                                  // onCreate and onResume both land here on launch
         val dev = GaugeLink.find(usb)
@@ -258,10 +272,10 @@ class MainActivity : ComponentActivity() {
 
     private fun sendCommand(cmd: String, label: String = cmd, then: ((String) -> Unit)? = null) {
         lifecycleScope.launch(Dispatchers.IO) {
-            val reply = GaugeLink.command(cmd)
+            val reply = Display.command(cmd)
             withContext(Dispatchers.Main) {
                 when {
-                    reply == null -> { note("$label: no reply - is the display still connected?"); if (!GaugeLink.isOpen) connected.value = false }
+                    reply == null -> { note("$label: no reply - is the display still connected?"); if (!Display.isOpen) connected.value = false }
                     else -> { note(if (reply.isEmpty()) "$label: ok" else "$label: ${reply.lines().first().take(120)}"); then?.invoke(reply) }
                 }
             }
@@ -279,7 +293,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             val frame = Frames.compose(make(), mode = scale.value)
             val jpg = Frames.jpeg(frame, 82)
-            val r = GaugeLink.sendFrame(jpg)
+            val r = Display.sendFrame(jpg)
             withContext(Dispatchers.Main) {
                 note(if (r.ok) "$label shown (${jpg.size / 1024} KB, ${r.millis} ms)" else "$label failed: ${r.error}")
             }
@@ -542,6 +556,10 @@ class MainActivity : ComponentActivity() {
                 }
                 if (second.value && !SecondScreenService.running) second.value = false
                 Updater.lastResult?.let { updateMsg.value = it; Updater.lastResult = null }
+                if (route.value == Display.Route.DECKHUB && connected.value != Deckhub.isOpen) {
+                    connected.value = Deckhub.isOpen
+                    if (!Deckhub.isOpen) { setState("The gauge is back on deckhub's desktop"); stopMirror(); stopSecond() }
+                }
                 val now = System.currentTimeMillis()                  // publish on deckhub and a connected display follows
                 if (fwAuto.value && connected.value && !fwBusy.value && now - lastFwCheck > 15 * 60_000L) { lastFwCheck = now; checkFirmware(autoInstall = true) }
                 delay(if (second.value) 200 else 500)
@@ -608,9 +626,59 @@ class MainActivity : ComponentActivity() {
         }
         if (vitals.value.isNotEmpty()) Text(vitals.value, color = Dim, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { connect() }, enabled = !connected.value) { Text("Connect") }
-            OutlinedButton(onClick = { refreshVitals() }, enabled = connected.value) { Text("Refresh") }
+            Choice("USB cable", route.value == Display.Route.USB, enabled = !busyWithScreen) { setRoute(Display.Route.USB) }
+            Choice("Deckhub (WiFi)", route.value == Display.Route.DECKHUB, enabled = !busyWithScreen) { setRoute(Display.Route.DECKHUB) }
         }
+        if (route.value == Display.Route.USB) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { connect() }, enabled = !connected.value) { Text("Connect") }
+                OutlinedButton(onClick = { refreshVitals() }, enabled = connected.value) { Text("Refresh") }
+            }
+        } else {
+            Text("The gauge is normally the Pi's second screen. Take it over to mirror this phone or run the second screen on it; " +
+                 "release it and the Pi's desktop comes back.", color = Dim, fontSize = 13.sp)
+            OutlinedTextField(value = deckhubToken.value, onValueChange = { deckhubToken.value = it.trim() }, label = { Text("Deck token") },
+                              singleLine = true, modifier = Modifier.fillMaxWidth(),
+                              visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+            OutlinedTextField(value = deckhubHost.value, onValueChange = { deckhubHost.value = it.trim() }, label = { Text("Deckhub address (blank = deckhub)") },
+                              singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!connected.value) Button(onClick = { takeOver() }, enabled = !takingOver.value) { Text(if (takingOver.value) "Connecting…" else "Take over the gauge") }
+                else Button(onClick = { releaseGauge() }, colors = ButtonDefaults.buttonColors(containerColor = Bad)) { Text("Release") }
+                OutlinedButton(onClick = { refreshVitals() }, enabled = connected.value) { Text("Refresh") }
+            }
+        }
+    }
+
+    private fun setRoute(r: Display.Route) {
+        if (r == route.value) return
+        if (route.value == Display.Route.DECKHUB) releaseGauge()
+        route.value = r; Display.route = r
+        getSharedPreferences("deckhub", 0).edit().putString("route", r.name).apply()
+        connected.value = Display.isOpen; vitals.value = ""
+        if (r == Display.Route.USB) connect() else setState("Take over the gauge from deckhub when you want it")
+    }
+
+    private fun takeOver() {
+        getSharedPreferences("deckhub", 0).edit().putString("token", deckhubToken.value).putString("host", deckhubHost.value).apply()
+        val hosts = if (deckhubHost.value.isNotBlank()) listOf(deckhubHost.value) else Deckhub.DEFAULT_HOSTS
+        takingOver.value = true; setState("Asking deckhub for the gauge…")
+        lifecycleScope.launch(Dispatchers.IO) {
+            val err = Deckhub.connect(hosts, deckhubToken.value)
+            withContext(Dispatchers.Main) {
+                takingOver.value = false
+                if (err != null) { connected.value = false; setState(err); return@withContext }
+                connected.value = true; setState("The gauge is yours (through ${Deckhub.host})"); note("took over the gauge from deckhub")
+                refreshVitals()
+            }
+        }
+    }
+
+    private fun releaseGauge() {
+        stopMirror(); stopSecond()
+        lifecycleScope.launch(Dispatchers.IO) { Deckhub.release() }
+        connected.value = false; vitals.value = ""; setState("Released - the gauge is back on deckhub's desktop"); note("released the gauge")
     }
 
     @OptIn(ExperimentalLayoutApi::class)
@@ -782,7 +850,8 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun FirmwareCard() = Section("Display firmware") {
         val id = displayFw.value
-        val idle = connected.value && !fwBusy.value
+        val idle = connected.value && !fwBusy.value && route.value == Display.Route.USB
+        if (route.value != Display.Route.USB) Text("Firmware updates need the display on this phone's USB (Connection: USB cable).", color = Dim, fontSize = 13.sp)
         Text(when {
                  fwRebooting -> "Restarting…"
                  !connected.value -> "Connect the display to see which firmware it runs"

@@ -72,7 +72,7 @@ class FramePump(private val threadName: String) {
                 if (keepPreview) preview = frame!!.copy(Bitmap.Config.ARGB_8888, false)
                 val jpg = Frames.jpeg(frame!!, quality)
                 size = jpg.size
-                result = GaugeLink.sendFrame(jpg)
+                result = Display.sendFrame(jpg)            // this phone's USB, or deckhub's gauge over WiFi
             } catch (e: Exception) {
                 status = "capture error: ${e.message?.take(60)}"     // one bad frame must not end the session
                 Thread.sleep(200); continue
@@ -84,7 +84,7 @@ class FramePump(private val threadName: String) {
             } else {
                 fails++
                 status = when {
-                    !GaugeLink.isOpen -> "display disconnected"
+                    !Display.isOpen -> "display disconnected"
                     fails >= 4 -> "display not responding - power-cycle it (unplug for a few seconds)"
                     else -> "frame failed: ${result.error}"
                 }
