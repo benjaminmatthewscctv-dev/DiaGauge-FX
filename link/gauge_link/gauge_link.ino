@@ -1,7 +1,7 @@
 // gauge_link - the Arduino Nano ESP32 that lives inside the DiaGauge FX display, wired to its J1 header for good.
 //
 //   Nano GND           -> J1-2 GND
-//   Nano D5 (GPIO8)    <- J1-4 display TX            (UART RX)
+//   Nano D6 (GPIO9)    <- J1-4 display TX            (UART RX; D5 on the first unit was damaged, so D6)
 //   Nano D4 (GPIO7)    -> J1-5 display RX            (UART TX)
 //   Nano D2 (GPIO5)    -> J1-3 BOOT0                 (1 k in series recommended)
 //   Nano D3 (GPIO6)    -> SW1's NRST pad             (open drain: only ever pulled low)
@@ -39,7 +39,7 @@
 #endif
 
 #define LINK_VERSION "0.1"
-#define PIN_RX    8
+#define PIN_RX    9                 // D6 (GPIO9). D5 (GPIO8) was the plan, but that pin was damaged by a solder bridge
 #define PIN_TX    7
 #define PIN_BOOT0 5
 #define PIN_NRST  6
