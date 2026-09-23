@@ -138,7 +138,9 @@ static void uart1_apply(uint32_t baud) {
   huart1.Init.OverSampling = UART_OVERSAMPLING_16;
   HAL_UART_Init(&huart1);
   __HAL_UART_ENABLE_IT(&huart1, UART_IT_RXNE);
-  HAL_NVIC_SetPriority(USART1_IRQn, 5, 0); HAL_NVIC_EnableIRQ(USART1_IRQn);
+  // Above the JPEG codec (4) and its DMA (3): at 4 Mbaud a byte arrives every 2.5 us, and a frame sent over J1 must not lose one
+  // while the previous frame decodes. The handler only moves one byte into the ring.
+  HAL_NVIC_SetPriority(USART1_IRQn, 2, 0); HAL_NVIC_EnableIRQ(USART1_IRQn);
   cur_baud = baud;
 }
 
@@ -262,7 +264,7 @@ static void help(void) {
       "  w<len> <crc32hex> firmware self-update (image follows; verified, programmed from RAM, then reset)\r\n"
       "  H identify: one machine-readable line with the firmware version, build and limits\r\n"
       "  O<text> notice in the status bar for 3 s, without leaving the page (dash, terminal, clock, CAN, about)\r\n"
-      "  B<1|2|4|9> baud 115200/230400/460800/921600   e explorer   i/r soft-I2C hunts   t/u/X touch   z<idx> tone\r\n"
+      "  B<1|2|4|9|7|8> baud 115200/230400/460800/921600/2M/4M   e explorer   i/r soft-I2C hunts   t/u/X touch   z<idx> tone\r\n"
       "  s SDRAM test   h<idx>/l<idx> drive output pin   p/P PA4 high/low   v<hex> polarity   f<0-9> pixel clock\r\n");
 }
 
@@ -426,7 +428,8 @@ static void apc_handler(const char *cmd) {
     switch (*a) { case '1': fb_checker(); break; case '2': fb_lines(); break; case '3': fb_ramps(); break; case '4': fb_gradient(); break; default: fb_bars(); break; }
     snprintf(line, sizeof line, "pattern %c drawn\r\n", *a); say(line); break;
   case 'c': if (*a == '0') { can_stop(); say("CAN off\r\n"); } else { if (ui_page() != PAGE_CANVAS) ui_set_page(PAGE_CANVAS); fb_bars(); say("bars\r\n"); } break;
-  case 'B': { uint32_t b = *a == '9' ? 921600 : *a == '4' ? 460800 : *a == '2' ? 230400 : 115200; snprintf(line, sizeof line, "baud -> %lu (switching now)\r\n", (unsigned long)b); say(line); pending_baud = b; } break;
+  // B7/B8 = 2/4 Mbaud: exact from the 100 MHz APB2, and from the ESP32's 80 MHz on the link board
+  case 'B': { uint32_t b = *a == '8' ? 4000000 : *a == '7' ? 2000000 : *a == '9' ? 921600 : *a == '4' ? 460800 : *a == '2' ? 230400 : 115200; snprintf(line, sizeof line, "baud -> %lu (switching now)\r\n", (unsigned long)b); say(line); pending_baud = b; } break;
   case 'e': ui_set_page(PAGE_TERM); explore_run(report); break;
   case 'i': ui_set_page(PAGE_TERM); swi2c_scan_all(report); break;
   case 'r': ui_set_page(PAGE_TERM); swi2c_reset_hunt(report); break;
