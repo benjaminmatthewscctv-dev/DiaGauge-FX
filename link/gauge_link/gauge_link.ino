@@ -19,6 +19,8 @@
 //  - Over WiFi (gauge-link.local): a console bridge on TCP 47820 (first line HELLO,<token>), and an HTTP API on port 80 to update
 //    the display (through its own self-update, falling back to the ROM bootloader), recover it from a stored known-good image,
 //    reset it, and update this board itself. tools/gauge_link.py drives it.
+//  - Bluetooth LE: "Gauge Link", Nordic UART Service (the usual BLE serial profile). The same console as TCP 47820 - first line
+//    HELLO,<token>, then bytes both ways. Phones use it with any NUS terminal app (or Gauge Link); it stays on when WiFi is off.
 //  - Known-good image: every firmware that the display is seen running after an update here is kept (plus the one before it) on
 //    this board's flash. If an update leaves the display silent, the kept one is written back through the bootloader.
 //
@@ -31,6 +33,9 @@
 #include <Preferences.h>
 #include "driver/uart.h"
 #include "esp32-hal-tinyusb.h"
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
 #include "arduino_secrets.h"
 #include "types.h"
 
@@ -38,7 +43,7 @@
 #error "build with GPIO pin numbering: esp32:esp32:nano_nora:PinNumbers=byGPIONumber (tools/build_link.sh does)"
 #endif
 
-#define LINK_VERSION "0.1"
+#define LINK_VERSION "0.2"
 #define PIN_RX    9                 // D6 (GPIO9). D5 (GPIO8) was the plan, but that pin was damaged by a solder bridge
 #define PIN_TX    7
 #define PIN_BOOT0 5
@@ -76,7 +81,7 @@ static Preferences prefs;
 static uint8_t *upBuf = NULL, *jobBuf = NULL;              // 1 MB each, PSRAM
 
 static bool hostNow() { return hostUsb && millis() - lastBeat < BEAT_TIMEOUT_MS; }
-static const char *ownerName() { static const char *n[] = { "none", "usb", "tcp", "job" }; return n[owner]; }
+static const char *ownerName() { static const char *n[] = { "none", "usb", "tcp", "job", "ble" }; return n[owner]; }
 
 static uint32_t crc32(const uint8_t *p, uint32_t n) {
   uint32_t c = 0xFFFFFFFFu;
@@ -339,6 +344,52 @@ static void usbCoding() {
   uartConfig(b, p);
 }
 
+// ---------------------------------------------------------------- Bluetooth LE console (Nordic UART Service)
+#define NUS_SERVICE "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define NUS_RX      "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"          // the phone writes here
+#define NUS_TX      "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"          // we notify here
+static BLEServer *bleServer = NULL; static BLECharacteristic *bleTx = NULL;
+static volatile bool bleConnected = false, bleRestartAdv = false; static bool bleAuthed = false;
+static uint8_t bleIn[4096]; static volatile uint16_t bleHead = 0, bleTail = 0;   // written by the BLE task, read by loop()
+static String bleHello;
+class NusServerCb : public BLEServerCallbacks {
+  void onConnect(BLEServer *) override { bleConnected = true; }
+  void onDisconnect(BLEServer *) override { bleConnected = false; bleRestartAdv = true; }
+};
+class NusRxCb : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    String v = c->getValue();
+    for (size_t i = 0; i < v.length(); i++) { uint16_t nh = (bleHead + 1) % sizeof bleIn; if (nh == bleTail) break; bleIn[bleHead] = (uint8_t)v[i]; bleHead = nh; }
+  }
+};
+static void bleSend(const uint8_t *d, int n) {                    // notifications of at most MTU - 3 bytes
+  if (!bleConnected || !bleTx) return;
+  int chunk = BLEDevice::getMTU() > 23 ? BLEDevice::getMTU() - 3 : 20; if (chunk > 244) chunk = 244;
+  for (int off = 0; off < n; off += chunk) { int m = n - off < chunk ? n - off : chunk; bleTx->setValue((uint8_t *)d + off, m); bleTx->notify(); delay(4); }
+}
+static void bleSay(const char *s) { bleSend((const uint8_t *)s, strlen(s)); }
+static void dropBle(const char *why) {                             // ends the session; the phone may stay connected and say HELLO again
+  if (bleAuthed && why) { bleSay("!link: "); bleSay(why); bleSay("\n"); }
+  bleAuthed = false; bleHello = "";
+  if (owner == OWN_BLE) {
+    owner = OWN_NONE;
+    if (curBaud != 115200) { apcSend("B1"); delay(60); uartConfig(115200, curPar); }
+  }
+}
+static void bleBegin() {
+  BLEDevice::init("Gauge Link");
+  BLEDevice::setMTU(247);
+  bleServer = BLEDevice::createServer(); bleServer->setCallbacks(new NusServerCb());
+  BLEService *svc = bleServer->createService(NUS_SERVICE);
+  bleTx = svc->createCharacteristic(NUS_TX, BLECharacteristic::PROPERTY_NOTIFY); bleTx->addDescriptor(new BLE2902());
+  BLECharacteristic *rx = svc->createCharacteristic(NUS_RX, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  rx->setCallbacks(new NusRxCb());
+  svc->start();
+  BLEAdvertising *adv = BLEDevice::getAdvertising(); adv->addServiceUUID(NUS_SERVICE); adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+  note("Bluetooth LE advertising as \"Gauge Link\"");
+}
+
 // ---------------------------------------------------------------- WiFi services
 static WebServer http(80);
 static WiFiServer consoleSrv(CONSOLE_PORT);
@@ -394,7 +445,7 @@ static void tcpAccept() {
   WiFiClient c = consoleSrv.accept(); c.setTimeout(3);
   String hello = c.readStringUntil('\n'); hello.trim();
   if (hello != String("HELLO,") + DECK_TOKEN) { c.print("!token\n"); c.stop(); return; }
-  if (owner == OWN_USB || owner == OWN_JOB || jobPending) { c.print(owner == OWN_USB ? "!busy: a PC is using the link's USB port\n" : "!busy: updating the display\n"); c.stop(); return; }
+  if (owner == OWN_USB || owner == OWN_JOB || owner == OWN_BLE || jobPending) { c.print(owner == OWN_USB ? "!busy: a PC is using the link's USB port\n" : owner == OWN_BLE ? "!busy: a phone is connected over Bluetooth\n" : "!busy: updating the display\n"); c.stop(); return; }
   dropTcp("another client connected");
   tcp = c; tcp.setNoDelay(true); owner = OWN_TCP; tcp.print("OK gauge-link " LINK_VERSION "\n");
 }
@@ -405,10 +456,11 @@ static void sinkFlush() {
   if (!outN) return;
   if (owner == OWN_USB) { if (Serial.availableForWrite() >= outN) Serial.write(outBuf, outN); }
   else if (owner == OWN_TCP && tcp) tcp.write(outBuf, outN);
+  else if (owner == OWN_BLE) bleSend(outBuf, outN);
   outN = 0;
 }
 static void sinkByte(uint8_t b) {
-  if (owner == OWN_TCP && tcpPendingBaud) {                 // the display confirms a B command with "... switching now"
+  if ((owner == OWN_TCP || owner == OWN_BLE) && tcpPendingBaud) {                 // the display confirms a B command with "... switching now"
     static const char key[] = "switching now";
     switchMatch = b == (uint8_t)key[switchMatch] ? switchMatch + 1 : (b == 's' ? 1 : 0);
     if (switchMatch == 13) { switchMatch = 0; sinkFlush(); delay(5); uart_set_baudrate(DISP_UART, tcpPendingBaud); curBaud = tcpPendingBaud; tcpPendingBaud = 0; }
@@ -444,6 +496,7 @@ static void pump() {
   else if (Serial.available()) {
     usbSeen = millis();
     if (owner == OWN_TCP) dropTcp("a PC took over through the USB port");
+    if (owner == OWN_BLE) dropBle("a PC took over through the USB port");
     if (owner == OWN_NONE) { owner = OWN_USB; note("PC bridge active"); }
     int m = Serial.read(buf, sizeof buf); if (m > 0 && owner == OWN_USB) DISP.write(buf, m);
   }
@@ -453,6 +506,19 @@ static void pump() {
     uartConfig(115200, 0);
   }
   if (owner == OWN_NONE && usbDtr && !diag) { owner = OWN_USB; usbSeen = millis(); note("PC bridge active"); dropTcp(NULL); }
+  // Bluetooth -> display (HELLO first)
+  if (bleRestartAdv) { bleRestartAdv = false; delay(200); BLEDevice::startAdvertising(); dropBle(NULL); note("Bluetooth: phone left"); }
+  while (bleTail != bleHead) {
+    uint8_t b = bleIn[bleTail]; bleTail = (bleTail + 1) % sizeof bleIn;
+    if (bleAuthed) { if (owner == OWN_BLE) { watchOutgoing(&b, 1); DISP.write(b); } continue; }
+    if (b == '\n') {
+      bleHello.trim();
+      if (bleHello != String("HELLO,") + DECK_TOKEN) bleSay("!token\n");
+      else if (owner != OWN_NONE || jobPending) bleSay(owner == OWN_USB ? "!busy: a PC is using the link's USB port\n" : owner == OWN_TCP ? "!busy: a WiFi client has the console\n" : "!busy: updating the display\n");
+      else { bleAuthed = true; owner = OWN_BLE; bleSay("OK gauge-link " LINK_VERSION "\n"); note("Bluetooth: phone has the console"); }
+      bleHello = "";
+    } else if (bleHello.length() < 120) bleHello += (char)b;
+  }
   // TCP -> display
   if (owner == OWN_TCP) {
     if (!tcp.connected()) { dropTcp(NULL); note("console client left"); return; }
@@ -507,6 +573,7 @@ static void handleStatus() {
   j += String(",\"j1_display_tx_level\":") + j1Level() + ",\"j1_bytes_in\":" + j1Bytes;   // idle high while the display runs
   j += String(",\"usb_host_has_port\":") + (hostNow() ? "true" : "false") + ",\"display_reports\":" + (beats ? "true" : "false");
   j += ",\"last_report_s_ago\":" + String(beats ? (millis() - lastBeat) / 1000 : -1);
+  j += String(",\"bluetooth\":{\"connected\":") + (bleConnected ? "true" : "false") + ",\"console\":" + (owner == OWN_BLE ? "true" : "false") + "}";
   j += String(",\"owner\":\"") + ownerName() + "\",\"bootloader_session\":" + (bootMode ? "true" : "false");
   j += ",\"display\":{\"version\":" + jsonStr(dispVersion) + ",\"code\":" + dispCode + ",\"seen_s_ago\":" + String(dispSeen ? (millis() - dispSeen) / 1000 : -1) + "}";
   j += ",\"known_good\":" + storedJson(golden) + ",\"previous\":" + storedJson(prevGolden);
@@ -600,12 +667,13 @@ void setup() {
   prefs.begin("gaugelink", false); whenUsb = prefs.getUChar("whenUsb", 0);
   WiFi.persistent(false); WiFi.setAutoReconnect(true);
   setupHttp();
+  bleBegin();
   note("gauge-link %s started (known-good: %s)", LINK_VERSION, golden.present ? golden.version : "none");
 }
 
 void loop() {
   if (jobPending && owner != OWN_USB) {
-    dropTcp("updating the display");
+    dropTcp("updating the display"); dropBle("updating the display");
     owner = OWN_JOB; jobPending = false; jobRunning = true;
     xTaskCreatePinnedToCore(jobTask, "job", 8192, NULL, 1, NULL, 1);
   }

@@ -266,6 +266,40 @@ static void help(void) {
       "  s SDRAM test   h<idx>/l<idx> drive output pin   p/P PA4 high/low   v<hex> polarity   f<0-9> pixel clock\r\n");
 }
 
+// ---- Bluetooth module on USART2 (PA2 TX / PA3 RX). The stock firmware drove a BLE module there with AT commands (AT+SCAN,
+// AT+CONNECT=, AT+ROLECHANGE, AT+UART=230400 ...) to reach its OBD dongle. `a` probes it; nothing else touches the port.
+static UART_HandleTypeDef huart2;
+static uint32_t bt_baud = 0;
+static void bt_open(uint32_t baud) {
+  if (bt_baud == baud) return;
+  __HAL_RCC_GPIOA_CLK_ENABLE(); __HAL_RCC_USART2_CLK_ENABLE();
+  GPIO_InitTypeDef g = {0};
+  g.Mode = GPIO_MODE_AF_PP; g.Pull = GPIO_PULLUP; g.Speed = GPIO_SPEED_FREQ_HIGH; g.Alternate = GPIO_AF7_USART2;
+  g.Pin = GPIO_PIN_2 | GPIO_PIN_3; HAL_GPIO_Init(GPIOA, &g);
+  if (bt_baud) HAL_UART_DeInit(&huart2);
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = baud; huart2.Init.WordLength = UART_WORDLENGTH_8B; huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE; huart2.Init.Mode = UART_MODE_TX_RX; huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  HAL_UART_Init(&huart2);
+  bt_baud = baud;
+}
+// Sends `tx` (plus CR LF when crlf) and collects whatever comes back until `ms` of silence; printable text, other bytes as '.'.
+static int bt_xfer(const char *tx, int crlf, char *rx, int n, uint32_t ms) {
+  uint8_t c;
+  __HAL_UART_CLEAR_OREFLAG(&huart2);
+  while (HAL_UART_Receive(&huart2, &c, 1, 0) == HAL_OK) {}
+  if (tx && *tx) HAL_UART_Transmit(&huart2, (uint8_t *)tx, (uint16_t)strlen(tx), 200);
+  if (crlf) HAL_UART_Transmit(&huart2, (uint8_t *)"\r\n", 2, 20);
+  int k = 0; uint32_t last = HAL_GetTick();
+  while (HAL_GetTick() - last < ms && k < n - 1) {
+    __HAL_UART_CLEAR_OREFLAG(&huart2);
+    if (HAL_UART_Receive(&huart2, &c, 1, 2) == HAL_OK) { rx[k++] = (c >= 32 && c < 127) ? (char)c : (c == '\r' || c == '\n') ? '|' : '.'; last = HAL_GetTick(); }
+  }
+  rx[k] = 0;
+  return k;
+}
+
 // Maintenance commands delivered as ESC _ <cmd> ESC \  by the host.
 static void apc_handler(const char *cmd) {
   char line[160];
@@ -277,6 +311,24 @@ static void apc_handler(const char *cmd) {
   switch (c) {
   case '?': help(); break;
   case 'O': if (*a) ui_toast(a); break;   // quiet on purpose: phones forward every notification with this
+  case 'a': {   // Bluetooth module: `a` = find it (AT at each common rate), `a<baud> <text>` = send one line, `a<baud>` = just listen
+    char r[120];
+    if (!*a) {
+      static const uint32_t rates[] = { 9600, 230400, 115200, 57600, 38400, 19200, 460800 };
+      for (unsigned i = 0; i < sizeof rates / sizeof rates[0]; i++) {
+        bt_open(rates[i]);
+        int n = bt_xfer("AT", 1, r, sizeof r, 300);
+        if (!n) n = bt_xfer("AT+INFO?", 1, r, sizeof r, 300);
+        snprintf(line, sizeof line, "bt %6lu: %s\r\n", (unsigned long)rates[i], n ? r : "(no answer)"); say(line);
+      }
+    } else {
+      const char *s = a; uint32_t baud = strtoul(s, (char **)&s, 10); if (!baud) baud = bt_baud ? bt_baud : 9600;
+      s = skipsp(s);
+      bt_open(baud);
+      int n = bt_xfer(s, *s != 0, r, sizeof r, *s ? 800 : 3000);
+      snprintf(line, sizeof line, "bt %lu > %s: %s\r\n", (unsigned long)baud, *s ? s : "(listen)", n ? r : "(no answer)"); say(line);
+    }
+  } break;
   case 'H':  // identity for tools and the phone app. key=value fields; `built` is last because the compiler's date contains spaces
     snprintf(line, sizeof line, "hello DiaGauge-FX fw=%s code=%d proto=1 max=%lu panel=%dx%d built=%s %s\r\n",
              FW_VERSION, FW_VERSION_CODE, (unsigned long)IAP_MAX_LEN, LCD_W, LCD_H, __DATE__, __TIME__);
