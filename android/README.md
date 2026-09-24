@@ -1,3 +1,5 @@
+> **Superseded (2026-09-24):** Gauge Link continues as the *Gauge Display* part of **DeckD**, in `AI-Cyberdeck/android/deckd` (same application id, so installed Gauge Links update themselves into DeckD). This copy is frozen at 1.3; make changes there.
+
 # Gauge Link - drive the DiaGauge display from a phone or tablet
 
 An Android app that plugs straight into the salvaged display. No deck, no network, no PC: the phone becomes the display's USB host,
