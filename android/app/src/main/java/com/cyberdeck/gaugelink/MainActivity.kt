@@ -592,6 +592,7 @@ class MainActivity : ComponentActivity() {
                 SendCard()
                 DisplayCard()
                 ObdCard()
+                ModulesCard()
                 FirmwareCard()
                 TerminalCard()
                 AppCard()
@@ -1049,6 +1050,76 @@ class MainActivity : ComponentActivity() {
             text = { Text("This sends OBD-II Mode 04: stored codes and freeze-frame data are erased and the check-engine light resets. Note the codes first if you need them.") },
             confirmButton = { TextButton(onClick = { carClearCodes() }) { Text("Clear") } },
             dismissButton = { TextButton(onClick = { carConfirmClear.value = false }) { Text("Cancel") } })
+    }
+
+    // ---------------------------------------------------------------- car modules (UDS)
+    // Manufacturer-side diagnostics, one module at a time, over the display's Cu.. commands: scan the bus for modules,
+    // open a session, read identification DIDs, read/clear a module's own codes, scan which DIDs it answers, raw requests.
+    private val modList = mutableStateOf<List<Pair<String, String>>>(emptyList())   // req -> resp (hex)
+    private val modSel = mutableStateOf("7E0")
+    private val modOut = mutableStateOf("Scan to find the modules on the bus. Needs the car connected (Connect above) with the ignition on.")
+    private val modBusy = mutableStateOf(false)
+    private val modRaw = mutableStateOf("22 F1 90")
+    private val modConfirmClear = mutableStateOf(false)
+
+    private fun modRun(cmd: String, label: String, timeoutMs: Long = 8000, then: ((String) -> Unit)? = null) {
+        modBusy.value = true; modOut.value = "$label…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val r = Display.command(cmd, timeoutMs, 500) ?: "no reply from the display"
+            withContext(Dispatchers.Main) { modOut.value = r.trimEnd().ifBlank { "$label: ok" }; modBusy.value = false; then?.invoke(r) }
+        }
+    }
+    private fun modScan() = modRun("Cus", "Scanning 700..7FF for modules", 20000) { r ->
+        modList.value = Regex("""req ([0-9A-Fa-f]{3}) -> resp ([0-9A-Fa-f]{3})""").findAll(r).map { it.groupValues[1].uppercase() to it.groupValues[2].uppercase() }.toList()
+    }
+    private fun modSelect(req: String, resp: String) { modSel.value = req; modRun("Cue $req $resp", "Selecting $req", 3000) }
+    private fun modIdentify() {
+        modBusy.value = true; modOut.value = "Reading identification…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            Display.command("Cup", 4000, 300)                                    // load the DID names if the card has them
+            val sb = StringBuilder()
+            for (did in listOf("F190", "F187", "F18C", "F191", "F195", "F189", "F18B", "F197"))
+                Display.command("Cur$did", 3000, 300)?.lines()?.firstOrNull { it.startsWith("DID") }?.let { sb.append(it.trimEnd()).append('\n') }
+            withContext(Dispatchers.Main) { modOut.value = sb.toString().ifBlank { "no identification DIDs answered (try Session ext first)" }; modBusy.value = false }
+        }
+    }
+
+    @Composable
+    private fun ModulesCard() = Section("Car modules (UDS)") {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = { modScan() }, enabled = connected.value && !modBusy.value) { Text("Scan modules") }
+            OutlinedButton(onClick = { modRun("Cua", "Full-system code scan (every module)", 45000) }, enabled = connected.value && !modBusy.value) { Text("All-module codes") }
+        }
+        if (modList.value.isNotEmpty()) Text("Found: tap one to select", color = Dim, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            modList.value.forEach { (req, resp) ->
+                Choice(req + (if (req == "7E0") " PCM" else if (req == "7E1") " TCM" else ""), modSel.value == req, !modBusy.value) { modSelect(req, resp) }
+            }
+        }
+        Text("Module ${modSel.value}", color = Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { modRun("Cun3", "Opening extended session", 4000) }, enabled = connected.value && !modBusy.value) { Text("Session ext") }
+            OutlinedButton(onClick = { modIdentify() }, enabled = connected.value && !modBusy.value) { Text("Identify") }
+            OutlinedButton(onClick = { modRun("Cuc", "Reading this module's codes", 6000) }, enabled = connected.value && !modBusy.value) { Text("Codes") }
+            OutlinedButton(onClick = { modConfirmClear.value = true }, enabled = connected.value && !modBusy.value) { Text("Clear") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { modRun("Cud F180 F1FF", "Scanning DIDs F180..F1FF", 90000) }, enabled = connected.value && !modBusy.value) { Text("DID scan F1xx") }
+            OutlinedButton(onClick = { modRun("Cud 0100 04FF", "Scanning DIDs 0100..04FF", 180000) }, enabled = connected.value && !modBusy.value) { Text("DID scan 01-04") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(value = modRaw.value, onValueChange = { modRaw.value = it }, singleLine = true, modifier = Modifier.weight(1f),
+                              label = { Text("raw UDS request (hex)") })
+            Button(onClick = { modRun("Cux " + modRaw.value.trim(), "Raw request", 5000) }, enabled = connected.value && !modBusy.value && modRaw.value.isNotBlank()) { Text("Send") }
+        }
+        if (modBusy.value) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        Text(modOut.value, color = Color.White, fontSize = 12.sp, lineHeight = 16.sp)
+        if (modConfirmClear.value) AlertDialog(
+            onDismissRequest = { modConfirmClear.value = false },
+            title = { Text("Clear codes in module ${modSel.value}?") },
+            text = { Text("UDS 0x14: erases this module's stored diagnostic information. Note the codes first if you need them.") },
+            confirmButton = { TextButton(onClick = { modConfirmClear.value = false; modRun("Cuk!", "Clearing module ${modSel.value}", 6000) }) { Text("Clear") } },
+            dismissButton = { TextButton(onClick = { modConfirmClear.value = false }) { Text("Cancel") } })
     }
 
     @OptIn(ExperimentalLayoutApi::class)
