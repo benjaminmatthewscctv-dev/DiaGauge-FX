@@ -10,7 +10,9 @@ enum { PAGE_DASH = 0, PAGE_TERM, PAGE_IMAGES, PAGE_CLOCK, PAGE_CAN, PAGE_CANVAS,
 
 // dashboard tiles (settings.tiles[] holds one per slot; 2x2 or 3x2 grid)
 enum { TILE_SYSTEM = 0, TILE_STORAGE, TILE_LINKS, TILE_INPUTS, TILE_CLOCK, TILE_TEMP, TILE_VOLTS,
-       TILE_HOST1, TILE_HOST2, TILE_HOST3, TILE_HOST4, TILE_NOTE, TILE_UPTIME, TILE_COUNT };
+       TILE_HOST1, TILE_HOST2, TILE_HOST3, TILE_HOST4, TILE_NOTE, TILE_UPTIME,
+       TILE_RPM, TILE_SPEED, TILE_COOLANT, TILE_FUEL, TILE_CARVOLTS, TILE_LOAD,   // live OBD-II car gauges (obd.h)
+       TILE_COUNT };
 const char *ui_tile_name(int t);
 int  ui_tile_find(const char *name);                  // name or number; -1 if unknown
 int  ui_set_theme(int idx);                           // applies, stores in settings, redraws; -1 if out of range

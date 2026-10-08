@@ -261,6 +261,7 @@ static void help(void) {
       "  Q<hexaddr> <len> QSPI hex dump   q<file> QSPI -> SD backup (64 MB)   N<dir> image folder\r\n"
       "  C<kbps> CAN listen-only   Cn<kbps> normal   Cs stats   Cx <id> <hex..> send   C0 off\r\n"
       "  Cd read stored DTCs (OBD-II Mode 03; needs normal mode + /obd/dtc_english.csv on the card)\r\n"
+      "  Cl live car data (Cl0 off)   Cv values   Cp<pid> one PID   Cc! clear codes   Ce1 29-bit addressing\r\n"
       "  Dc <rgb>  Dr x y w h <rgb>  Do x y w h <rgb>  Dl x1 y1 x2 y2 <rgb>  Dt x y scale <rgb> text  Db x y w h pct <rgb>\r\n"
       "  M usb mass-storage   Mc usb serial   Mb boot as drive on/off   I raw 800x480 BGR image   T1-5 patterns\r\n"
       "  J<len> JPEG frame (video / 2nd monitor, ack '.')   P<file> play MJPEG AVI   p stop   j leave video page\r\n"
@@ -447,6 +448,22 @@ static void apc_handler(const char *cmd) {
       while (n < 8) { s = skipsp(s); if (!*s) break; d[n++] = (uint8_t)strtoul(s, (char **)&s, 16); }
       int r = can_send(id, id > 0x7FF, d, (uint8_t)n);
       snprintf(line, sizeof line, "CAN send %lX [%d]: %s\r\n", (unsigned long)id, n, r == 0 ? "queued" : r == -2 ? "refused (listen-only; use Cn<kbps>)" : "failed"); say(line);
+    } else if (*a == 'l') {   // Cl / Cl0: live car data on/off (Mode 01 polling of the dashboard PIDs)
+      int on = a[1] != '0';
+      obd_live_set(on);
+      snprintf(line, sizeof line, "OBD live %s%s\r\n", on ? "ON" : "off", (on && !(can_up() && !can_is_silent())) ? " (CAN must be up in normal mode: Cn500)" : ""); say(line);
+    } else if (*a == 'v') {   // Cv: one-line snapshot of the live values
+      char lv[200]; obd_live_text(lv, sizeof lv); say(lv); say("\r\n");
+    } else if (*a == 'p') {   // Cp<hex pid>: one Mode 01 PID, raw data bytes
+      uint8_t pid = (uint8_t)strtoul(a + 1, 0, 16), d[8]; int n = obd_pid(pid, d, sizeof d);
+      if (n < 0) snprintf(line, sizeof line, "PID %02X: %s\r\n", pid, n == -2 ? "CAN not ready (Cn500)" : n == -3 ? "send failed" : "no reply");
+      else { int p = snprintf(line, sizeof line, "PID %02X:", pid); for (int i = 0; i < n; i++) p += snprintf(line + p, sizeof line - p, " %02X", d[i]); snprintf(line + p, sizeof line - p, "\r\n"); }
+      say(line);
+    } else if (*a == 'c') {   // Cc!: clear the car's stored codes (Mode 04); the ! keeps it from ever being sent by accident
+      if (a[1] != '!') say("Cc! clears the car's stored trouble codes and freeze frames. Add the ! to confirm.\r\n");
+      else { int r = obd_clear_codes(); snprintf(line, sizeof line, "%s\r\n", r < 0 ? "CAN not ready (Cn500)" : obd_message()); say(line); if (ui_page() == PAGE_CAN) ui_can_refresh(); }
+    } else if (*a == 'e') {   // Ce1 / Ce0: 29-bit (extended) OBD addressing for the cars that use it
+      obd_set_ext(a[1] == '1'); snprintf(line, sizeof line, "OBD addressing: %s\r\n", obd_ext() ? "29-bit (0x18DB33F1)" : "11-bit (0x7DF)"); say(line);
     } else if (*a == 'd') {   // Cd: OBD-II Mode 03 stored-DTC read (needs normal mode)
       int r = obd_scan();
       snprintf(line, sizeof line, "%s\r\n", obd_message()); say(line);
@@ -703,6 +720,7 @@ int main(void) {
   btn_event_t ev;
   while (1) {
     ui_tick();
+    obd_tick();
     video_tick();
     ltdc_poll_underrun();
     { static uint32_t last_clean = 0; if (cache_wb && HAL_GetTick() - last_clean >= 8) { last_clean = HAL_GetTick(); SCB_CleanDCache(); } }   // write-back: push UI drawing out to the LTDC

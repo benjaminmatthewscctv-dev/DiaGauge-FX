@@ -64,7 +64,8 @@ static void uptime_text(char *v, size_t n, uint32_t s) {
 }
 
 // ---------------------------------------------------------------- dashboard: a themed grid of tiles
-static const char *TILE_NAMES[TILE_COUNT] = { "system", "storage", "links", "inputs", "clock", "temp", "volts", "host1", "host2", "host3", "host4", "note", "uptime" };
+static const char *TILE_NAMES[TILE_COUNT] = { "system", "storage", "links", "inputs", "clock", "temp", "volts", "host1", "host2", "host3", "host4", "note", "uptime",
+                                              "rpm", "speed", "coolant", "fuel", "carvolts", "load" };
 const char *ui_tile_name(int t) { return (t >= 0 && t < TILE_COUNT) ? TILE_NAMES[t] : "?"; }
 int ui_tile_find(const char *n) {
   if (!n || !*n) return -1;
@@ -191,6 +192,31 @@ static void tile_content(int i, int type, int x, int y, int w, int h) {
         seg[k] = 0; if (*p == '|') p++;
         gfx_text(cx, cy + line * dy, 1, line == 0 ? C_WHITE : C_TEXT, C_PANEL, seg); line++;
       }
+    } break;
+    case TILE_RPM: case TILE_SPEED: case TILE_COOLANT: case TILE_FUEL: case TILE_CARVOLTS: case TILE_LOAD: {
+      // live car gauges from the OBD-II link (obd.c): a 270-degree dial each, red-lined where it matters
+      float val = 0, lo = 0, hi = 100; const char *lab = ""; uint32_t bit = 0; int dec = 0;
+      switch (type) {
+        case TILE_RPM:      val = obd_live.rpm;          hi = 8000; lab = "engine RPM";    bit = OBD_RPM; break;
+        case TILE_SPEED:    val = obd_live.speed_kmh;    hi = 240;  lab = "speed km/h";    bit = OBD_SPEED; break;
+        case TILE_COOLANT:  val = obd_live.coolant_c; lo = -40; hi = 150; lab = "coolant C"; bit = OBD_COOLANT; break;
+        case TILE_FUEL:     val = obd_live.fuel_pct;     hi = 100;  lab = "fuel %";        bit = OBD_FUEL; break;
+        case TILE_CARVOLTS: val = obd_live.volts; lo = 8; hi = 16;  lab = "battery V";     bit = OBD_VOLTS; dec = 1; break;
+        default:            val = obd_live.load_pct;     hi = 100;  lab = "engine load %"; bit = OBD_LOAD; break;
+      }
+      if (!obd_live_on() || !(obd_live.ok & bit)) {
+        gfx_fill(x + 2, y + 30, w - 4, h - 32, C_PANEL);
+        gfx_text(cx, cy + 30, 1, C_DIM, C_PANEL, obd_live_on() ? "no data from car" : "car link off");
+        gfx_text(cx, cy + 56, 1, C_DIM, C_PANEL, obd_live_on() ? "engine on? Cn500?" : "ESC _ Cn500 + Cl");
+        break;
+      }
+      fmtf(v, sizeof v, val, dec);
+      uint32_t col = tile_color(i);
+      if (type == TILE_COOLANT && val >= 110) col = C_BAD;
+      else if (type == TILE_RPM && val >= 6500) col = C_BAD;
+      else if (type == TILE_CARVOLTS && (val < 12.0f || val > 15.0f)) col = C_WARN;
+      else if (type == TILE_FUEL && val <= 10) col = C_WARN;
+      dial(x, y, w, h, val, lo, hi, v, lab, col);
     } break;
     case TILE_UPTIME: {
       vitals_read(&vt); int sc = w >= 380 ? 3 : 2; uint32_t days = vt.uptime_s / 86400;
@@ -337,6 +363,7 @@ static void about_draw(void) {
     "  L<dir> list  R<file> cat  F<file> download  U<file> <n> upload",
     "  V<file> view BMP  Y<file> screenshot  Q<hex> <n> QSPI  q backup",
     "  C<kbps> CAN listen  Cn<kbps> normal  Cs stats  Cx send  Cd DTCs",
+    "  Cl live car data  Cv values  Cp<pid>  Cc! clear codes  Ce1 29-bit",
     "  Dc <rgb>  Dr x y w h <rgb>  Dt x y s <rgb> text  (canvas page)",
     "  M usb drive mode  Mc usb serial  I raw image  T1-5 patterns  e",
     "  ot<theme> ol<4|6> os<slot> <tile> ov<n> <val> on<note> oc<slot>",
@@ -403,6 +430,7 @@ void ui_tick(void) {
     else if (page == PAGE_CLOCK) clock_update(0);
     else if (page == PAGE_CAN) can_update(0);
   } else if (page == PAGE_CAN && (now & 0xFF) == 0) can_update(0);   // faster refresh while frames stream in
+  else if (page == PAGE_DASH && obd_live_on() && (now & 0xFF) == 0) dash_update();   // car gauges move ~4x a second
 }
 
 void ui_button(const btn_event_t *e) {
