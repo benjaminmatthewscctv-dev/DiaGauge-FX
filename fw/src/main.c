@@ -8,6 +8,7 @@
 #include "vitals.h"
 #include "canbus.h"
 #include "obd.h"
+#include "uds.h"
 #include "input.h"
 #include "ui.h"
 #include "usb_device.h"
@@ -262,6 +263,7 @@ static void help(void) {
       "  C<kbps> CAN listen-only   Cn<kbps> normal   Cs stats   Cx <id> <hex..> send   C0 off\r\n"
       "  Cl live car data (Cl0 off; Cl 0C 0D.. picks PIDs)  Cv values  Cq supported PIDs  Ci VIN  Cg<name> log to card (Cg0)\r\n"
       "  Cp<pid> one PID   Cd / Cd7 / Cda stored / pending / permanent codes   Cc! clear codes   Ce1 29-bit addressing\r\n"
+      "  Cu UDS to one module: s scan  e <req> select  n3 session  r<DID> read  c codes  k! clear  x raw  d DID scan  p profile  a all-module codes\r\n"
       "  Dc <rgb>  Dr x y w h <rgb>  Do x y w h <rgb>  Dl x1 y1 x2 y2 <rgb>  Dt x y scale <rgb> text  Db x y w h pct <rgb>\r\n"
       "  M usb mass-storage   Mc usb serial   Mb boot as drive on/off   I raw 800x480 BGR image   T1-5 patterns\r\n"
       "  J<len> JPEG frame (video / 2nd monitor, ack '.')   P<file> play MJPEG AVI   p stop   j leave video page\r\n"
@@ -477,6 +479,98 @@ static void apc_handler(const char *cmd) {
     } else if (*a == 'g') {   // Cg<name>: log the polled PIDs to /obd/log/<name>.csv on the card; Cg0 stops
       if (a[1] == '0' && !a[2]) { obd_log_stop(); say("log stopped\r\n"); }
       else { int r = obd_log_start(a + 1); snprintf(line, sizeof line, "%s\r\n", r == 0 ? obd_log_name() : r == -1 ? "no card mounted" : "cannot open the log file"); say(line); }
+    } else if (*a == 'u') {   // Cu...: UDS to one module (Phase 2, read-only). Cu? lists the sub-commands.
+      const char *b = a + 1; char sub = *b ? *b : '?'; const char *arg = skipsp(b + 1);
+      uds_ecu_t cur = uds_selected();
+      switch (sub) {
+        case 's': {   // Cus [from to]: probe the diagnostic id range with tester-present, list who answers
+          uint32_t from = 0x700, to = 0x7FF;
+          if (*arg) { char *e; from = strtoul(arg, &e, 16); if (e != arg) { const char *t = skipsp(e); if (*t) to = strtoul(t, 0, 16); } }
+          uds_ecu_t found[24]; int n = uds_scan(from, to, found, 24);
+          if (n < 0) { say("CAN not ready (Cn500)\r\n"); break; }
+          snprintf(line, sizeof line, "%d module(s) answered tester-present in %03lX..%03lX\r\n", n, (unsigned long)from, (unsigned long)to); say(line);
+          for (int i = 0; i < n; i++) {
+            snprintf(line, sizeof line, "  req %03lX -> resp %03lX%s\r\n", (unsigned long)found[i].req, (unsigned long)found[i].resp,
+                     found[i].req == 0x7E0 ? "  (PCM / engine)" : found[i].req == 0x7E1 ? "  (TCM / transmission)" : ""); say(line);
+          }
+        } break;
+        case 'e': {   // Cue <req> [resp]: select the module to talk to
+          char *e; uint32_t rq = strtoul(arg, &e, 16), rs = 0;
+          if (e == arg) { say("Cue <req hex> [resp hex]   e.g. Cue 7E0\r\n"); break; }
+          const char *t = skipsp(e); if (*t) rs = strtoul(t, 0, 16);
+          uds_select(rq, rs); cur = uds_selected();
+          snprintf(line, sizeof line, "module %03lX -> %03lX selected\r\n", (unsigned long)cur.req, (unsigned long)cur.resp); say(line);
+        } break;
+        case 't': { int r = uds_tester_present(); snprintf(line, sizeof line, "tester present: %s\r\n", r == 0 ? "ok" : r == -4 ? uds_nrc_text(uds_last_nrc()) : r == -3 ? "no reply" : "CAN not ready"); say(line); } break;
+        case 'n': {   // Cun<sess>: diagnostic session (1 default, 3 extended), kept alive while active
+          uint8_t s = (uint8_t)(*arg ? strtoul(arg, 0, 16) : 3); int r = uds_session(s);
+          snprintf(line, sizeof line, "session %02X: %s\r\n", s, r == 0 ? "active (kept alive)" : r == -4 ? uds_nrc_text(uds_last_nrc()) : r == -3 ? "no reply" : "CAN not ready"); say(line);
+        } break;
+        case 'r': {   // Cur<DID>: ReadDataByIdentifier, decoded through the profile when it knows the DID
+          uint16_t did = (uint16_t)strtoul(arg, 0, 16); uint8_t d[200]; int n = uds_read_did(did, d, sizeof d);
+          if (n < 0) snprintf(line, sizeof line, "DID %04X: %s\r\n", did, n == -4 ? uds_nrc_text(uds_last_nrc()) : n == -3 ? "no reply" : "CAN not ready");
+          else {
+            char txt[120]; const char *k, *nm, *u; int f; float s, o; uds_decode(did, d, n, txt, sizeof txt);
+            if (uds_did_info(did, &k, &nm, &u, &f, &s, &o)) snprintf(line, sizeof line, "DID %04X %s (%s): %s\r\n", did, nm, k, txt);
+            else snprintf(line, sizeof line, "DID %04X [%d]: %s\r\n", did, n, txt);
+          }
+          say(line);
+        } break;
+        case 'c': {   // Cuc [mask]: the selected module's trouble codes (0x19 02)
+          uint8_t mask = *arg ? (uint8_t)strtoul(arg, 0, 16) : 0xFF; uds_dtc_t dt[32]; int n = uds_read_dtcs(mask, dt, 32);
+          if (n < 0) { snprintf(line, sizeof line, "module codes: %s\r\n", n == -4 ? uds_nrc_text(uds_last_nrc()) : n == -3 ? "no reply" : "CAN not ready"); say(line); break; }
+          snprintf(line, sizeof line, "module %03lX: %d code(s) (status mask %02X)\r\n", (unsigned long)cur.req, n, mask); say(line);
+          for (int i = 0; i < n; i++) {
+            snprintf(line, sizeof line, "  %s-%02X status %02X%s%s%s\r\n", dt[i].code, dt[i].ftb, dt[i].status,
+                     (dt[i].status & 0x08) ? " confirmed" : "", (dt[i].status & 0x04) ? " pending" : "", (dt[i].status & 0x80) ? " MIL" : ""); say(line);
+          }
+        } break;
+        case 'k': {   // Cuk!: clear the selected module's codes (0x14); the ! keeps it deliberate
+          if (b[1] != '!') { say("Cuk! clears the selected module's codes. Add the ! to confirm.\r\n"); break; }
+          int r = uds_clear_dtcs(); snprintf(line, sizeof line, "clear: %s\r\n", r == 0 ? "acknowledged" : r == -4 ? uds_nrc_text(uds_last_nrc()) : r == -3 ? "no reply" : "CAN not ready"); say(line);
+        } break;
+        case 'x': {   // Cux <hex bytes>: raw request in, raw response out (the development console)
+          uint8_t rq[7]; int n = 0; const char *s = arg;
+          while (*s && n < 7) { char *e; unsigned v = (unsigned)strtoul(s, &e, 16); if (e == s) break; rq[n++] = (uint8_t)v; s = skipsp(e); }
+          if (!n) { say("Cux <hex bytes> (up to 7)   e.g. Cux 22 F1 90\r\n"); break; }
+          uint8_t rs[200]; int r = uds_xfer(rq, n, rs, sizeof rs, 1500);
+          if (r == -4) snprintf(line, sizeof line, "raw: negative response %02X (%s)\r\n", uds_last_nrc(), uds_nrc_text(uds_last_nrc()));
+          else if (r < 0) snprintf(line, sizeof line, "raw: %s\r\n", r == -3 ? "no reply" : "CAN not ready / bad request");
+          else { int p = snprintf(line, sizeof line, "raw [%d]:", r); for (int i = 0; i < r && p < (int)sizeof line - 6; i++) p += snprintf(line + p, sizeof line - p, " %02X", rs[i]); snprintf(line + p, sizeof line - p, "\r\n"); }
+          say(line);
+        } break;
+        case 'd': {   // Cud <from> [to]: which DIDs the module answers - the reverse-engineering scanner
+          char *e; uint32_t from = strtoul(arg, &e, 16);
+          if (e == arg) { say("Cud <from hex> [to hex]   e.g. Cud F180 F1FF\r\n"); break; }
+          const char *t = skipsp(e); uint32_t to = *t ? strtoul(t, 0, 16) : from + 0xFF;
+          if (to > 0xFFFF) to = 0xFFFF; if (to < from) to = from; if (to - from > 0x0FFF) to = from + 0x0FFF;
+          uint16_t fnd[64]; int n = uds_scan_dids((uint16_t)from, (uint16_t)to, fnd, 64, 120);
+          if (n < 0) { say("CAN not ready (Cn500)\r\n"); break; }
+          snprintf(line, sizeof line, "%d DID(s) answered in %04lX..%04lX:", n, (unsigned long)from, (unsigned long)to); say(line);
+          for (int i = 0; i < n; i++) { snprintf(line, sizeof line, " %04X", fnd[i]); say(line); }
+          say("\r\n");
+        } break;
+        case 'p': {   // Cup[file]: load a DID profile from the card (names + decoders)
+          const char *path = *arg ? arg : "/obd/dids_standard.csv"; int n = uds_profile_load(path);
+          if (n < 0) snprintf(line, sizeof line, "profile: cannot open %s\r\n", path); else snprintf(line, sizeof line, "profile: %d DID(s) loaded from %s\r\n", n, path);
+          say(line);
+        } break;
+        case 'a': {   // Cua: find every module, then read each one's codes - the full-system scan
+          uds_ecu_t found[24]; int n = uds_scan(0x700, 0x7FF, found, 24);
+          if (n < 0) { say("CAN not ready (Cn500)\r\n"); break; }
+          snprintf(line, sizeof line, "%d module(s)\r\n", n); say(line);
+          for (int i = 0; i < n; i++) {
+            uds_select(found[i].req, found[i].resp); uds_dtc_t dt[32]; int cnt = uds_read_dtcs(0xFF, dt, 32);
+            if (cnt < 0) snprintf(line, sizeof line, "  %03lX: %s\r\n", (unsigned long)found[i].req, cnt == -4 ? uds_nrc_text(uds_last_nrc()) : "no reply to 0x19");
+            else snprintf(line, sizeof line, "  %03lX: %d code(s)\r\n", (unsigned long)found[i].req, cnt);
+            say(line);
+            for (int j = 0; j < cnt; j++) { snprintf(line, sizeof line, "      %s-%02X status %02X\r\n", dt[j].code, dt[j].ftb, dt[j].status); say(line); }
+          }
+          uds_select(cur.req, cur.resp);
+        } break;
+        default:
+          say("Cu: s scan [from to]   e <req> [resp] select   t tester-present   n<sess> session   r<DID> read   c [mask] codes   k! clear   x <hex..> raw   d <from> [to] DID scan   p[file] profile   a all-module codes\r\n");
+      }
     } else if (*a == 'p') {   // Cp<hex pid>: one Mode 01 PID, raw data bytes
       uint8_t pid = (uint8_t)strtoul(a + 1, 0, 16), d[8]; int n = obd_pid(pid, d, sizeof d);
       if (n < 0) snprintf(line, sizeof line, "PID %02X: %s\r\n", pid, n == -2 ? "CAN not ready (Cn500)" : n == -3 ? "send failed" : "no reply");
@@ -744,6 +838,7 @@ int main(void) {
   while (1) {
     ui_tick();
     obd_tick();
+    uds_tick();
     video_tick();
     ltdc_poll_underrun();
     { static uint32_t last_clean = 0; if (cache_wb && HAL_GetTick() - last_clean >= 8) { last_clean = HAL_GetTick(); SCB_CleanDCache(); } }   // write-back: push UI drawing out to the LTDC

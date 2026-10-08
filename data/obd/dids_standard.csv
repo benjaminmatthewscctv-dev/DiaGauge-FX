@@ -1,0 +1,26 @@
+# UDS DID profile for the DiaGauge (load on the display with:  ESC _ Up/obd/dids_standard.csv ESC \ ).
+# DID,key,name,unit,f,s,o     f: 0 = A*s+o   1 = (256A+B)*s+o   2 = ascii text   3 = raw hex
+# The ISO 14229 identification DIDs every UDS module should answer; add the Chrysler-specific ones as we find them
+# with the DID scanner (Ud) on the 2008 Sebring - see the end of this file.
+F180,bootsw,Boot software id,,2,1,0
+F181,appsw,Application software id,,2,1,0
+F182,appdata,Application data id,,2,1,0
+F186,session,Active diagnostic session,,3,1,0
+F187,part,Manufacturer part number,,2,1,0
+F188,ecusw,ECU software number,,2,1,0
+F189,ecuswv,ECU software version,,2,1,0
+F18A,supplier,System supplier id,,2,1,0
+F18B,mfgdate,ECU manufacturing date,,2,1,0
+F18C,serial,ECU serial number,,2,1,0
+F190,vin,VIN,,2,1,0
+F191,hwnum,ECU hardware number,,2,1,0
+F192,supphw,Supplier hardware number,,2,1,0
+F193,supphwv,Supplier hardware version,,2,1,0
+F194,suppsw,Supplier software number,,2,1,0
+F195,suppswv,Supplier software version,,2,1,0
+F197,sysname,System name / engine type,,2,1,0
+F198,tester,Repair shop / tester serial,,2,1,0
+F199,progdate,Programming date,,2,1,0
+F19D,instdate,ECU installation date,,2,1,0
+# ---- Chrysler 2008 (JS platform) - fill in from Ud scans; numeric example of the format:
+# 1234,transtemp,Transmission temp,C,0,1,-40
