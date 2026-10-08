@@ -84,6 +84,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -581,6 +588,7 @@ class MainActivity : ComponentActivity() {
                 MirrorCard()
                 SendCard()
                 DisplayCard()
+                ObdCard()
                 FirmwareCard()
                 TerminalCard()
                 AppCard()
@@ -844,6 +852,141 @@ class MainActivity : ComponentActivity() {
             OutlinedButton(onClick = { sendCommand("x", "save settings") }, enabled = connected.value) { Text("Save settings") }
             OutlinedButton(onClick = { sendCommand("OHello from Gauge Link", "notice") }, enabled = connected.value) { Text("Test notice") }
         }
+    }
+
+    // ---------------------------------------------------------------- car / OBD-II
+    // The display's CAN transceiver is wired to the car's OBD-II port; the firmware does the ISO-TP work and this card
+    // is the readout: live gauges (polled with `Cv`), stored codes (`Cd`), clear (`Cc!`), and car gauges on the display itself.
+    private val carLive = mutableStateOf(false)
+    private val carVals = mutableStateOf<Map<String, String>>(emptyMap())
+    private val carCodes = mutableStateOf<List<Pair<String, String>>>(emptyList())
+    private val carStatus = mutableStateOf("Plug the display's CAN into the OBD-II port, engine running, then Connect.")
+    private val carBitrate = mutableIntStateOf(500)
+    private val carExt = mutableStateOf(false)
+    private val carConfirmClear = mutableStateOf(false)
+
+    private fun carConnect() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val r1 = Display.command("Cn${carBitrate.intValue}") ?: ""
+            Display.command(if (carExt.value) "Ce1" else "Ce0")
+            val r2 = Display.command("Cl") ?: ""
+            withContext(Dispatchers.Main) {
+                carLive.value = r1.contains("up", true)
+                carStatus.value = if (carLive.value) "Linked at ${carBitrate.intValue} kbps - reading the car…" else "CAN did not come up: ${r1.lines().firstOrNull() ?: "no reply"}"
+                note("car: ${r1.lines().firstOrNull()}  /  ${r2.lines().firstOrNull()}")
+            }
+        }
+    }
+    private fun carDisconnect() {
+        carLive.value = false
+        sendCommand("Cl0", "car live off"); sendCommand("C0", "CAN off")
+        carStatus.value = "Disconnected."; carVals.value = emptyMap()
+    }
+    private fun carReadCodes() {
+        carStatus.value = "Reading stored codes…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val r = Display.command("Cd", 5000, 400) ?: ""
+            withContext(Dispatchers.Main) {
+                val lines = r.lines().map { it.trimEnd() }.filter { it.isNotBlank() }
+                carStatus.value = lines.firstOrNull() ?: "no reply"
+                carCodes.value = lines.drop(1).mapNotNull { l ->
+                    val t = l.trim(); val sp = t.indexOf(' ')
+                    if (sp > 0 && t.length >= 5 && t[0] in "PCBU") Pair(t.substring(0, sp), t.substring(sp).trim()) else null
+                }
+            }
+        }
+    }
+    private fun carClearCodes() {
+        carConfirmClear.value = false; carStatus.value = "Clearing…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val r = Display.command("Cc!", 4000, 400) ?: "no reply"
+            withContext(Dispatchers.Main) { carStatus.value = r.lines().firstOrNull() ?: "no reply"; carCodes.value = emptyList() }
+        }
+    }
+    private fun carShowOnDisplay() {
+        listOf("j", "ol6", "os0 rpm", "os1 speed", "os2 coolant", "os3 fuel", "os4 carvolts", "os5 load", "G0").forEach { sendCommand(it, "display: $it") }
+        note("car gauges put on the display's dashboard (hold MAIN there to keep them)")
+    }
+
+    @Composable
+    private fun CarDial(label: String, value: Float?, lo: Float, hi: Float, unit: String, col: Color, modifier: Modifier = Modifier) {
+        val f = if (value == null) 0f else ((value - lo) / (hi - lo)).coerceIn(0f, 1f)
+        Box(modifier.aspectRatio(1f), contentAlignment = Alignment.Center) {
+            Canvas(Modifier.fillMaxSize().padding(6.dp)) {
+                val stroke = Stroke(width = size.minDimension * 0.09f, cap = StrokeCap.Round)
+                val inset = stroke.width / 2
+                val arcSize = Size(size.width - stroke.width, size.height - stroke.width)
+                drawArc(Color(0xFF263240), 135f, 270f, false, Offset(inset, inset), arcSize, style = stroke)
+                if (f > 0f) drawArc(col, 135f, 270f * f, false, Offset(inset, inset), arcSize, style = stroke)
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(if (value == null) "--" else if (unit == "V") "%.1f".format(value) else "${value.toInt()}", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                Text(label, color = Dim, fontSize = 11.sp)
+                Text(unit, color = Dim, fontSize = 10.sp)
+            }
+        }
+    }
+
+    @Composable
+    private fun ObdCard() = Section("Car / OBD-II") {
+        // live polling while linked
+        LaunchedEffect(carLive.value) {
+            while (carLive.value && isActive) {
+                val r = withContext(Dispatchers.IO) { Display.command("Cv", 1200, 120) }
+                if (r != null) {
+                    val m = HashMap<String, String>()
+                    r.lines().firstOrNull { it.startsWith("live=") }?.split(' ')?.forEach { tok -> val e = tok.indexOf('='); if (e > 0) m[tok.substring(0, e)] = tok.substring(e + 1) }
+                    if (m.isNotEmpty()) carVals.value = m
+                } else if (!Display.isOpen) { carLive.value = false; connected.value = false }
+                delay(350)
+            }
+        }
+        val v = carVals.value
+        fun num(k: String): Float? = v[k]?.toFloatOrNull()
+        Text(carStatus.value, color = Dim, fontSize = 13.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Bus", color = Dim, fontSize = 12.sp)
+            Choice("500 k", carBitrate.intValue == 500, !carLive.value) { carBitrate.intValue = 500 }
+            Choice("250 k", carBitrate.intValue == 250, !carLive.value) { carBitrate.intValue = 250 }
+            Spacer(Modifier.width(6.dp))
+            Switch(checked = carExt.value, onCheckedChange = { carExt.value = it }, enabled = !carLive.value)
+            Text("29-bit", color = Dim, fontSize = 12.sp)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!carLive.value) Button(onClick = { carConnect() }, enabled = connected.value) { Text("Connect to car") }
+            else OutlinedButton(onClick = { carDisconnect() }) { Text("Disconnect") }
+            OutlinedButton(onClick = { carShowOnDisplay() }, enabled = connected.value) { Text("Gauges on display") }
+        }
+        if (carLive.value) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                CarDial("RPM", num("rpm"), 0f, 8000f, "rpm", if ((num("rpm") ?: 0f) >= 6500f) Bad else Accent, Modifier.weight(1f))
+                CarDial("Speed", num("spd"), 0f, 240f, "km/h", Accent, Modifier.weight(1f))
+                CarDial("Coolant", num("cool"), -40f, 150f, "°C", if ((num("cool") ?: 0f) >= 110f) Bad else Accent, Modifier.weight(1f))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                CarDial("Fuel", num("fuel"), 0f, 100f, "%", if ((num("fuel") ?: 100f) <= 10f) Warn else Accent, Modifier.weight(1f))
+                CarDial("Battery", num("volt"), 8f, 16f, "V", num("volt")?.let { if (it < 12f || it > 15f) Warn else Accent } ?: Accent, Modifier.weight(1f))
+                CarDial("Load", num("load"), 0f, 100f, "%", Accent, Modifier.weight(1f))
+            }
+            Text("intake ${v["iat"] ?: "-"} °C   ·   MAF ${v["maf"] ?: "-"} g/s   ·   throttle ${v["thr"] ?: "-"} %   ·   ${v["age"] ?: "-"} ms old   ·   ${v["err"] ?: "0"} errors",
+                 color = Dim, fontSize = 12.sp)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { carReadCodes() }, enabled = connected.value) { Text("Read codes") }
+            OutlinedButton(onClick = { carConfirmClear.value = true }, enabled = connected.value && carCodes.value.isNotEmpty()) { Text("Clear codes") }
+        }
+        carCodes.value.forEach { (code, desc) ->
+            Row(verticalAlignment = Alignment.Top) {
+                Text(code, color = Warn, fontWeight = FontWeight.Bold, modifier = Modifier.width(64.dp))
+                Text(desc, color = Color.White, fontSize = 13.sp)
+            }
+        }
+        if (carConfirmClear.value) AlertDialog(
+            onDismissRequest = { carConfirmClear.value = false },
+            title = { Text("Clear the car's trouble codes?") },
+            text = { Text("This sends OBD-II Mode 04: stored codes and freeze-frame data are erased and the check-engine light resets. Note the codes first if you need them.") },
+            confirmButton = { TextButton(onClick = { carClearCodes() }) { Text("Clear") } },
+            dismissButton = { TextButton(onClick = { carConfirmClear.value = false }) { Text("Cancel") } })
     }
 
     @OptIn(ExperimentalLayoutApi::class)
