@@ -260,8 +260,8 @@ static void help(void) {
       "  L<dir> list   R<file> cat   F<file> download   U<file> <bytes> upload raw   E<dir> mkdir   V<file> view BMP   Y<file> screenshot\r\n"
       "  Q<hexaddr> <len> QSPI hex dump   q<file> QSPI -> SD backup (64 MB)   N<dir> image folder\r\n"
       "  C<kbps> CAN listen-only   Cn<kbps> normal   Cs stats   Cx <id> <hex..> send   C0 off\r\n"
-      "  Cd read stored DTCs (OBD-II Mode 03; needs normal mode + /obd/dtc_english.csv on the card)\r\n"
-      "  Cl live car data (Cl0 off)   Cv values   Cp<pid> one PID   Cc! clear codes   Ce1 29-bit addressing\r\n"
+      "  Cl live car data (Cl0 off; Cl 0C 0D.. picks PIDs)  Cv values  Cq supported PIDs  Ci VIN  Cg<name> log to card (Cg0)\r\n"
+      "  Cp<pid> one PID   Cd / Cd7 / Cda stored / pending / permanent codes   Cc! clear codes   Ce1 29-bit addressing\r\n"
       "  Dc <rgb>  Dr x y w h <rgb>  Do x y w h <rgb>  Dl x1 y1 x2 y2 <rgb>  Dt x y scale <rgb> text  Db x y w h pct <rgb>\r\n"
       "  M usb mass-storage   Mc usb serial   Mb boot as drive on/off   I raw 800x480 BGR image   T1-5 patterns\r\n"
       "  J<len> JPEG frame (video / 2nd monitor, ack '.')   P<file> play MJPEG AVI   p stop   j leave video page\r\n"
@@ -448,12 +448,35 @@ static void apc_handler(const char *cmd) {
       while (n < 8) { s = skipsp(s); if (!*s) break; d[n++] = (uint8_t)strtoul(s, (char **)&s, 16); }
       int r = can_send(id, id > 0x7FF, d, (uint8_t)n);
       snprintf(line, sizeof line, "CAN send %lX [%d]: %s\r\n", (unsigned long)id, n, r == 0 ? "queued" : r == -2 ? "refused (listen-only; use Cn<kbps>)" : "failed"); say(line);
-    } else if (*a == 'l') {   // Cl / Cl0: live car data on/off (Mode 01 polling of the dashboard PIDs)
-      int on = a[1] != '0';
-      obd_live_set(on);
-      snprintf(line, sizeof line, "OBD live %s%s\r\n", on ? "ON" : "off", (on && !(can_up() && !can_is_silent())) ? " (CAN must be up in normal mode: Cn500)" : ""); say(line);
-    } else if (*a == 'v') {   // Cv: one-line snapshot of the live values
-      char lv[200]; obd_live_text(lv, sizeof lv); say(lv); say("\r\n");
+    } else if (*a == 'l') {   // Cl: live car data on (dashboard set) / Cl0 off / Cl 0C 0D 05 ..: poll exactly these PIDs
+      if (a[1] == '0' && !a[2]) { obd_live_set(0); obd_log_stop(); say("OBD live off\r\n"); }
+      else {
+        uint8_t set[32]; int n = 0; const char *s = skipsp(a + 1);
+        while (*s && n < 32) { char *e; unsigned v = (unsigned)strtoul(s, &e, 16); if (e == s) break; set[n++] = (uint8_t)v; s = skipsp(e); }
+        int kept = obd_set_poll(n ? set : 0, n);
+        obd_live_set(1);
+        snprintf(line, sizeof line, "OBD live ON, polling %d PID(s)%s%s\r\n", kept, obd_discovered() ? "" : " (no answer to the supported-PID query yet)",
+                 (can_up() && !can_is_silent()) ? "" : " - CAN must be up in normal mode: Cn500"); say(line);
+      }
+    } else if (*a == 'v') {   // Cv: one-line snapshot of the live values (dashboard keys first, then every other polled PID)
+      char lv[400]; obd_live_text(lv, sizeof lv); say(lv); say("\r\n");
+    } else if (*a == 'q') {   // Cq: what the car supports (Mode 01 bitmaps), one "PID key name|unit" line per decodable PID
+      int n = obd_discover();
+      if (n < 0) say("CAN not ready (Cn500)\r\n");
+      else {
+        snprintf(line, sizeof line, "supported %d PID(s)%s\r\n", n, n == 0 ? " - no reply to PID 00 (ignition on? bitrate?)" : ""); say(line);
+        for (int i = 0; i < obd_table_count(); i++) {
+          uint8_t pid; const char *k, *nm, *u; obd_table_get(i, &pid, &k, &nm, &u);
+          if (n == 0 || obd_supported(pid)) { snprintf(line, sizeof line, "  %02X %s %s|%s\r\n", pid, k, nm, u); say(line); }
+        }
+      }
+    } else if (*a == 'i') {   // Ci: VIN + calibration ID (Mode 09)
+      char vin[24], cal[24]; int r = obd_identify(vin, sizeof vin, cal, sizeof cal);
+      if (r < 0) say("CAN not ready (Cn500)\r\n");
+      else { snprintf(line, sizeof line, "VIN=%s CAL=%s\r\n", vin[0] ? vin : "(no reply)", cal[0] ? cal : "-"); say(line); }
+    } else if (*a == 'g') {   // Cg<name>: log the polled PIDs to /obd/log/<name>.csv on the card; Cg0 stops
+      if (a[1] == '0' && !a[2]) { obd_log_stop(); say("log stopped\r\n"); }
+      else { int r = obd_log_start(a + 1); snprintf(line, sizeof line, "%s\r\n", r == 0 ? obd_log_name() : r == -1 ? "no card mounted" : "cannot open the log file"); say(line); }
     } else if (*a == 'p') {   // Cp<hex pid>: one Mode 01 PID, raw data bytes
       uint8_t pid = (uint8_t)strtoul(a + 1, 0, 16), d[8]; int n = obd_pid(pid, d, sizeof d);
       if (n < 0) snprintf(line, sizeof line, "PID %02X: %s\r\n", pid, n == -2 ? "CAN not ready (Cn500)" : n == -3 ? "send failed" : "no reply");
@@ -464,8 +487,8 @@ static void apc_handler(const char *cmd) {
       else { int r = obd_clear_codes(); snprintf(line, sizeof line, "%s\r\n", r < 0 ? "CAN not ready (Cn500)" : obd_message()); say(line); if (ui_page() == PAGE_CAN) ui_can_refresh(); }
     } else if (*a == 'e') {   // Ce1 / Ce0: 29-bit (extended) OBD addressing for the cars that use it
       obd_set_ext(a[1] == '1'); snprintf(line, sizeof line, "OBD addressing: %s\r\n", obd_ext() ? "29-bit (0x18DB33F1)" : "11-bit (0x7DF)"); say(line);
-    } else if (*a == 'd') {   // Cd: OBD-II Mode 03 stored-DTC read (needs normal mode)
-      int r = obd_scan();
+    } else if (*a == 'd') {   // Cd stored / Cd7 pending / Cda permanent trouble codes (needs normal mode)
+      int r = obd_scan_mode(a[1] == '7' ? 0x07 : (a[1] == 'a' || a[1] == 'A') ? 0x0A : 0x03);
       snprintf(line, sizeof line, "%s\r\n", obd_message()); say(line);
       for (int i = 0; i < obd_count(); i++) { const char *c, *d; obd_get(i, &c, &d); snprintf(line, sizeof line, "  %-6s %s\r\n", c, d); say(line); }
       if (ui_page() == PAGE_CAN) ui_can_refresh();

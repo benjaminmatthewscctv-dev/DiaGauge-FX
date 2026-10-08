@@ -363,7 +363,7 @@ static void about_draw(void) {
     "  L<dir> list  R<file> cat  F<file> download  U<file> <n> upload",
     "  V<file> view BMP  Y<file> screenshot  Q<hex> <n> QSPI  q backup",
     "  C<kbps> CAN listen  Cn<kbps> normal  Cs stats  Cx send  Cd DTCs",
-    "  Cl live car data  Cv values  Cp<pid>  Cc! clear codes  Ce1 29-bit",
+    "  Cl live  Cv values  Cq PIDs  Ci VIN  Cg log  Cd/7/a codes  Cc! clear",
     "  Dc <rgb>  Dr x y w h <rgb>  Dt x y s <rgb> text  (canvas page)",
     "  M usb drive mode  Mc usb serial  I raw image  T1-5 patterns  e",
     "  ot<theme> ol<4|6> os<slot> <tile> ov<n> <val> on<note> oc<slot>",
