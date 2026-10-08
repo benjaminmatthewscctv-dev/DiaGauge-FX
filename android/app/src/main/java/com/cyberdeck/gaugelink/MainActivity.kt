@@ -91,6 +91,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.Checkbox
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -864,17 +867,44 @@ class MainActivity : ComponentActivity() {
     private val carBitrate = mutableIntStateOf(500)
     private val carExt = mutableStateOf(false)
     private val carConfirmClear = mutableStateOf(false)
+    private val carVin = mutableStateOf("")
+    private val carPids = mutableStateOf<List<Triple<Int, String, String>>>(emptyList())   // pid, key, "name|unit" the car supports
+    private val carSelected = mutableStateOf<Set<Int>>(emptySet())
+    private val carPickOpen = mutableStateOf(false)
+    private val carLogging = mutableStateOf(false)
+    private val carDashPids = setOf(0x0C, 0x0D, 0x05, 0x11, 0x04, 0x0F, 0x10, 0x2F, 0x42)
+    private val carFixedKeys = setOf("live", "rpm", "spd", "cool", "iat", "maf", "thr", "fuel", "load", "volt", "age", "err")
 
     private fun carConnect() {
         lifecycleScope.launch(Dispatchers.IO) {
             val r1 = Display.command("Cn${carBitrate.intValue}") ?: ""
             Display.command(if (carExt.value) "Ce1" else "Ce0")
             val r2 = Display.command("Cl") ?: ""
+            val q = Display.command("Cq", 6000, 400) ?: ""                 // what this car supports
+            val id = Display.command("Ci", 5000, 400) ?: ""
             withContext(Dispatchers.Main) {
                 carLive.value = r1.contains("up", true)
-                carStatus.value = if (carLive.value) "Linked at ${carBitrate.intValue} kbps - reading the car…" else "CAN did not come up: ${r1.lines().firstOrNull() ?: "no reply"}"
+                carPids.value = q.lines().mapNotNull { l ->
+                    val m = Regex("""^\s*([0-9A-Fa-f]{2}) (\S+) (.*)$""").find(l.trimEnd()) ?: return@mapNotNull null
+                    Triple(m.groupValues[1].toInt(16), m.groupValues[2], m.groupValues[3])
+                }
+                if (carSelected.value.isEmpty()) carSelected.value = carPids.value.map { it.first }.filter { it in carDashPids }.toSet()
+                carVin.value = id.lines().firstOrNull { it.startsWith("VIN=") } ?: ""
+                carStatus.value = if (carLive.value) "Linked at ${carBitrate.intValue} kbps - ${carPids.value.size} readable values on this car" else "CAN did not come up: ${r1.lines().firstOrNull() ?: "no reply"}"
                 note("car: ${r1.lines().firstOrNull()}  /  ${r2.lines().firstOrNull()}")
             }
+        }
+    }
+    private fun carApplyPids() {
+        val list = carSelected.value.sorted().joinToString(" ") { "%02X".format(it) }
+        sendCommand("Cl $list", "poll PIDs")
+        carPickOpen.value = false
+    }
+    private fun carToggleLog() {
+        if (carLogging.value) { sendCommand("Cg0", "log stop"); carLogging.value = false }
+        else {
+            val name = "drive-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+            sendCommand("Cg$name", "log start") { r -> carLogging.value = r.contains("/obd/log/"); carStatus.value = r.lines().firstOrNull() ?: r }
         }
     }
     private fun carDisconnect() {
@@ -882,10 +912,10 @@ class MainActivity : ComponentActivity() {
         sendCommand("Cl0", "car live off"); sendCommand("C0", "CAN off")
         carStatus.value = "Disconnected."; carVals.value = emptyMap()
     }
-    private fun carReadCodes() {
-        carStatus.value = "Reading stored codes…"
+    private fun carReadCodes(cmd: String = "Cd") {
+        carStatus.value = when (cmd) { "Cd7" -> "Reading pending codes…"; "Cda" -> "Reading permanent codes…"; else -> "Reading stored codes…" }
         lifecycleScope.launch(Dispatchers.IO) {
-            val r = Display.command("Cd", 5000, 400) ?: ""
+            val r = Display.command(cmd, 5000, 400) ?: ""
             withContext(Dispatchers.Main) {
                 val lines = r.lines().map { it.trimEnd() }.filter { it.isNotBlank() }
                 carStatus.value = lines.firstOrNull() ?: "no reply"
@@ -944,6 +974,7 @@ class MainActivity : ComponentActivity() {
         val v = carVals.value
         fun num(k: String): Float? = v[k]?.toFloatOrNull()
         Text(carStatus.value, color = Dim, fontSize = 13.sp)
+        if (carVin.value.isNotBlank()) Text(carVin.value.replace("VIN=", "VIN ").replace(" CAL=", "   ·   cal "), color = Color.White, fontSize = 12.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Bus", color = Dim, fontSize = 12.sp)
             Choice("500 k", carBitrate.intValue == 500, !carLive.value) { carBitrate.intValue = 500 }
@@ -956,6 +987,11 @@ class MainActivity : ComponentActivity() {
             if (!carLive.value) Button(onClick = { carConnect() }, enabled = connected.value) { Text("Connect to car") }
             else OutlinedButton(onClick = { carDisconnect() }) { Text("Disconnect") }
             OutlinedButton(onClick = { carShowOnDisplay() }, enabled = connected.value) { Text("Gauges on display") }
+        }
+        if (carLive.value) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { carPickOpen.value = true }, enabled = carPids.value.isNotEmpty()) { Text("Pick values (${carSelected.value.size})") }
+            if (carLogging.value) Button(onClick = { carToggleLog() }, colors = ButtonDefaults.buttonColors(containerColor = Bad)) { Text("■ Stop log") }
+            else OutlinedButton(onClick = { carToggleLog() }) { Text("● Log to card") }
         }
         if (carLive.value) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -970,11 +1006,37 @@ class MainActivity : ComponentActivity() {
             }
             Text("intake ${v["iat"] ?: "-"} °C   ·   MAF ${v["maf"] ?: "-"} g/s   ·   throttle ${v["thr"] ?: "-"} %   ·   ${v["age"] ?: "-"} ms old   ·   ${v["err"] ?: "0"} errors",
                  color = Dim, fontSize = 12.sp)
+            // everything else being polled, named from the car's own supported list
+            val meta = carPids.value.associate { it.second to it.third }
+            val extras = v.filterKeys { it !in carFixedKeys }
+            if (extras.isNotEmpty()) Text(extras.entries.joinToString("   ·   ") { (k, value) ->
+                val nu = meta[k]?.split("|") ?: listOf(k, ""); "${nu[0]} $value ${nu.getOrElse(1) { "" }}".trim()
+            }, color = Color.White, fontSize = 13.sp)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { carReadCodes() }, enabled = connected.value) { Text("Read codes") }
-            OutlinedButton(onClick = { carConfirmClear.value = true }, enabled = connected.value && carCodes.value.isNotEmpty()) { Text("Clear codes") }
+            OutlinedButton(onClick = { carReadCodes("Cd7") }, enabled = connected.value) { Text("Pending") }
+            OutlinedButton(onClick = { carReadCodes("Cda") }, enabled = connected.value) { Text("Permanent") }
+            OutlinedButton(onClick = { carConfirmClear.value = true }, enabled = connected.value && carCodes.value.isNotEmpty()) { Text("Clear") }
         }
+        if (carPickOpen.value) AlertDialog(
+            onDismissRequest = { carPickOpen.value = false },
+            title = { Text("Values to read live") },
+            text = {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    carPids.value.forEach { (pid, key, nameUnit) ->
+                        val on = pid in carSelected.value
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable {
+                            carSelected.value = if (on) carSelected.value - pid else carSelected.value + pid }) {
+                            Checkbox(checked = on, onCheckedChange = { carSelected.value = if (it) carSelected.value + pid else carSelected.value - pid })
+                            Text(nameUnit.substringBefore("|") + (nameUnit.substringAfter("|", "").let { if (it.isNotBlank()) "  ($it)" else "" }), fontSize = 14.sp)
+                            Spacer(Modifier.weight(1f)); Text("%02X".format(pid), color = Dim, fontSize = 11.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { carApplyPids() }) { Text("Apply") } },
+            dismissButton = { TextButton(onClick = { carPickOpen.value = false }) { Text("Cancel") } })
         carCodes.value.forEach { (code, desc) ->
             Row(verticalAlignment = Alignment.Top) {
                 Text(code, color = Warn, fontWeight = FontWeight.Bold, modifier = Modifier.width(64.dp))
