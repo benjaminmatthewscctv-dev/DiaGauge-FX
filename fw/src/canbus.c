@@ -75,6 +75,33 @@ int can_last(int back, can_frame_t *out) {
   *out = ring[(ring_head - 1 - (uint32_t)back) % RING];
   return 0;
 }
+int can_autodetect(can_detect_t *out, uint32_t window_ms) {
+  static const uint32_t RATES[] = { 500, 250, 125, 1000, 100, 50 };
+  memset(out, 0, sizeof *out);
+  uint32_t best = 0, best_frames = 0, best_errs = 0;
+  for (unsigned i = 0; i < sizeof RATES / sizeof RATES[0]; i++) {
+    if (can_init(RATES[i], 0) != 0) continue;              // silent: PA12 is never driven
+    can_reset_stats();
+    HAL_Delay(window_ms);
+    uint32_t fr = can_rx_count(), er = can_err_count();
+    if (fr > best_frames && fr >= 3 * er) { best = RATES[i]; best_frames = fr; best_errs = er; }
+  }
+  if (!best) { can_stop(); return -1; }
+  can_init(best, 0); can_reset_stats();
+  uint32_t t0 = HAL_GetTick();
+  while (HAL_GetTick() - t0 < 500) {                       // collect the distinct ids on the bus
+    for (int b = 0; b < RING; b++) {
+      can_frame_t f; if (can_last(b, &f)) break;
+      int dup = 0; for (int k = 0; k < out->nids; k++) if (out->ids[k] == f.id) dup = 1;
+      if (!dup && out->nids < 12) out->ids[out->nids++] = f.id;
+    }
+    HAL_Delay(5);
+  }
+  out->kbps = best; out->frames = best_frames; out->errs = best_errs;
+  out->fps = can_rx_count() * 2;                            // frames in the 500 ms sample
+  return 0;
+}
+
 uint32_t can_rx_seq(void) { return ring_head; }
 int can_at(uint32_t seq, can_frame_t *out) {
   uint32_t head = ring_head;

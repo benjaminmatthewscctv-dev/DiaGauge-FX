@@ -264,6 +264,7 @@ static void help(void) {
       "  Cl live car data (Cl0 off; Cl 0C 0D.. picks PIDs)  Cv values  Cq supported PIDs  Ci VIN  Cg<name> log to card (Cg0)\r\n"
       "  Cp<pid> one PID   Cd / Cd7 / Cda stored / pending / permanent codes   Cc! clear codes   Ce1 29-bit addressing\r\n"
       "  Cu UDS to one module: s scan  e <req> select  n3 session  r<DID> read  c codes  k! clear  x raw  d DID scan  p profile  a all-module codes\r\n"
+      "  Ca detect the bus on the wired pins (listen-only): bitrate, frames/s, ids heard -> CAN-C 6/14 or CAN-IHS 3/11\r\n"
       "  Dc <rgb>  Dr x y w h <rgb>  Do x y w h <rgb>  Dl x1 y1 x2 y2 <rgb>  Dt x y scale <rgb> text  Db x y w h pct <rgb>\r\n"
       "  M usb mass-storage   Mc usb serial   Mb boot as drive on/off   I raw 800x480 BGR image   T1-5 patterns\r\n"
       "  J<len> JPEG frame (video / 2nd monitor, ack '.')   P<file> play MJPEG AVI   p stop   j leave video page\r\n"
@@ -479,6 +480,19 @@ static void apc_handler(const char *cmd) {
     } else if (*a == 'g') {   // Cg<name>: log the polled PIDs to /obd/log/<name>.csv on the card; Cg0 stops
       if (a[1] == '0' && !a[2]) { obd_log_stop(); say("log stopped\r\n"); }
       else { int r = obd_log_start(a + 1); snprintf(line, sizeof line, "%s\r\n", r == 0 ? obd_log_name() : r == -1 ? "no card mounted" : "cannot open the log file"); say(line); }
+    } else if (*a == 'a') {   // Ca: listen-only bus detection on whatever OBD pins we are wired to
+      obd_live_set(0);
+      can_detect_t det; int r = can_autodetect(&det, 300);
+      if (r != 0) say("no CAN traffic heard at 500/250/125/1000/100/50 kbps - check the wiring (OBD pins 6/14 or 3/11) and that the ignition is on\r\n");
+      else {
+        const char *bus = det.kbps == 500 ? "CAN-C powertrain (OBD pins 6/14)" : det.kbps == 125 ? "CAN-IHS interior (OBD pins 3/11)"
+                        : det.kbps == 250 ? "250 kbps bus (J1939 / some body nets)" : "CAN bus";
+        snprintf(line, sizeof line, "bus: %lu kbps, %lu frames/s, %lu errors -> %s\r\n", (unsigned long)det.kbps, (unsigned long)det.fps, (unsigned long)det.errs, bus); say(line);
+        int p = snprintf(line, sizeof line, "ids:");
+        for (int i = 0; i < det.nids && p < (int)sizeof line - 12; i++) p += snprintf(line + p, sizeof line - p, " %lX", (unsigned long)det.ids[i]);
+        snprintf(line + p, sizeof line - p, "\r\n"); say(line);
+        say("CAN left up listen-only at that rate; Cn<kbps> to talk to the car\r\n");
+      }
     } else if (*a == 'u') {   // Cu...: UDS to one module (Phase 2, read-only). Cu? lists the sub-commands.
       const char *b = a + 1; char sub = *b ? *b : '?'; const char *arg = skipsp(b + 1);
       uds_ecu_t cur = uds_selected();

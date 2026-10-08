@@ -19,3 +19,8 @@ uint32_t can_rx_seq(void);                        // total frames ever received 
 int  can_at(uint32_t seq, can_frame_t *out);      // the frame at an absolute sequence, if still in the 16-deep ring; -1 if gone/not yet
 void can_reset_stats(void);
 void can_frame_text(const can_frame_t *f, char *out, size_t n);
+
+// Listen-only bus detection: tries each bitrate silently on whatever pins we are wired to, keeps the one that carries
+// clean traffic, then samples the ids heard. Never transmits. CAN is left up listen-only at the detected rate.
+typedef struct { uint32_t kbps, frames, errs, fps; uint32_t ids[12]; int nids; } can_detect_t;
+int  can_autodetect(can_detect_t *out, uint32_t window_ms);   // 0 = found, -1 = nothing heard at any rate
