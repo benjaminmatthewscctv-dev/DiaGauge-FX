@@ -19,8 +19,11 @@ import java.io.ByteArrayOutputStream
  *
  * Two things learned the hard way on this display, both handled here:
  *  - it only transmits after the host raises DTR (SET_CONTROL_LINE_STATE), so without that every command looks ignored;
- *  - it has no reset line, and pushed faster than about 8 frames a second its decoder stops acknowledging and it wedges until it is
- *    power-cycled. So a frame is only sent once the previous one was acknowledged, and callers pace to 8 fps at most.
+ *  - it has no reset line. An early decoder race made it wedge above ~8 fps until it was power-cycled; that was fixed in firmware
+ *    (atomic JPEG resume, codec abort with the JPEG IRQ masked, a full codec reset after any failure), and the PC tool now streams
+ *    the same firmware at 15-30 fps. A frame is still only sent once the previous one is acknowledged, so the rate self-limits to
+ *    whatever the display can decode and the USB link can carry; the ceiling below is just a slider bound, and FramePump backs off
+ *    on its own if frames ever start failing.
  *
  * One transaction at a time: the mirroring service and the buttons share this object, and `lock` keeps a command's reply from being
  * read as a frame's acknowledgement.
@@ -28,7 +31,7 @@ import java.io.ByteArrayOutputStream
 object GaugeLink {
     const val VID = 0x0483
     const val PID = 0x5740
-    const val MAX_FPS = 8
+    const val MAX_FPS = 20   // decode-bound ceiling (~24 fps local); ack-gated so it self-limits. Was 8 for the old decoder wedge.
 
     private const val ESC = 0x1b
     private val lock = Any()
