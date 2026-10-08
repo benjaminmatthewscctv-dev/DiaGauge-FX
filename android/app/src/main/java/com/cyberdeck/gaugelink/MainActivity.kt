@@ -875,6 +875,60 @@ class MainActivity : ComponentActivity() {
     private val carLogging = mutableStateOf(false)
     private val carDashPids = setOf(0x0C, 0x0D, 0x05, 0x11, 0x04, 0x0F, 0x10, 0x2F, 0x42)
     private val carFixedKeys = setOf("live", "rpm", "spd", "cool", "iat", "maf", "thr", "fuel", "load", "volt", "age", "err")
+    private val carDetect = mutableStateOf("")       // last bus-detect report
+    private val carBus = mutableIntStateOf(0)         // detected kbps (0 = not detected yet)
+    private val carDetecting = mutableStateOf(false)
+
+    // Listen-only: the display tries each bitrate silently on the pins it is wired to and reports what it hears.
+    private fun carDetectBus() {
+        carDetecting.value = true; carDetect.value = "Listening on the wired pins at 500 / 250 / 125 / 1000 / 100 / 50 kbps…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val r = Display.command("Ca", 12000, 600) ?: "no reply from the display"
+            withContext(Dispatchers.Main) {
+                carDetect.value = r.trimEnd()
+                val k = Regex("""bus: (\d+) kbps""").find(r)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                carBus.intValue = k
+                if (k in listOf(500, 250, 125)) carBitrate.intValue = k
+                carDetecting.value = false
+            }
+        }
+    }
+
+    // The OBD-II connector as seen looking into the car's socket: pins 1-8 top row, 9-16 bottom row.
+    @Composable
+    private fun ObdPinMap(detectedKbps: Int) {
+        fun role(pin: Int) = when (pin) {
+            6, 14 -> "CAN-C" ; 3, 11 -> "CAN-IHS" ; 4, 5 -> "GND" ; 16 -> "+12V" ; 7 -> "K-line" ; 2, 10 -> "J1850" ; else -> ""
+        }
+        fun color(pin: Int) = when (role(pin)) {
+            "CAN-C"   -> if (detectedKbps == 500) Accent else Color(0xFF2A4A48)
+            "CAN-IHS" -> if (detectedKbps == 125) Accent else Color(0xFF4A3A20)
+            "GND"     -> Color(0xFF3A4652)
+            "+12V"    -> Bad
+            ""        -> Color(0xFF1C242E)
+            else      -> Color(0xFF26303C)
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(1..8, 9..16).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    row.forEach { pin ->
+                        Card(colors = CardDefaults.cardColors(containerColor = color(pin)), shape = RoundedCornerShape(8.dp), modifier = Modifier.weight(1f).height(44.dp)) {
+                            Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                                Text("$pin", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                if (role(pin).isNotEmpty()) Text(role(pin), color = Color.White, fontSize = 8.sp)
+                            }
+                        }
+                    }
+                }
+            }
+            Text(when (detectedKbps) {
+                500 -> "Wired to pins 6/14 — CAN-C powertrain (PCM, TCM, ABS). Lit green."
+                125 -> "Wired to pins 3/11 — CAN-IHS interior (body, instrument cluster, airbag). Lit green."
+                0 -> "Tap Detect bus: the pair you're wired to lights green. 6/14 = powertrain, 3/11 = interior on this Chrysler."
+                else -> "Detected $detectedKbps kbps — not one of the two Chrysler buses; check the pair."
+            }, color = Dim, fontSize = 12.sp)
+        }
+    }
 
     private fun carConnect() {
         lifecycleScope.launch(Dispatchers.IO) {
@@ -980,10 +1034,17 @@ class MainActivity : ComponentActivity() {
             Text("Bus", color = Dim, fontSize = 12.sp)
             Choice("500 k", carBitrate.intValue == 500, !carLive.value) { carBitrate.intValue = 500 }
             Choice("250 k", carBitrate.intValue == 250, !carLive.value) { carBitrate.intValue = 250 }
+            Choice("125 k", carBitrate.intValue == 125, !carLive.value) { carBitrate.intValue = 125 }
             Spacer(Modifier.width(6.dp))
             Switch(checked = carExt.value, onCheckedChange = { carExt.value = it }, enabled = !carLive.value)
             Text("29-bit", color = Dim, fontSize = 12.sp)
         }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = { carDetectBus() }, enabled = connected.value && !carLive.value && !carDetecting.value) { Text(if (carDetecting.value) "Listening…" else "Detect bus") }
+            if (carBus.intValue > 0) Text("${carBus.intValue} kbps", color = Accent, fontWeight = FontWeight.Bold)
+        }
+        ObdPinMap(carBus.intValue)
+        if (carDetect.value.isNotBlank()) Text(carDetect.value, color = Color.White, fontSize = 12.sp, lineHeight = 16.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (!carLive.value) Button(onClick = { carConnect() }, enabled = connected.value) { Text("Connect to car") }
             else OutlinedButton(onClick = { carDisconnect() }) { Text("Disconnect") }
