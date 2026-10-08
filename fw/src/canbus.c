@@ -75,6 +75,15 @@ int can_last(int back, can_frame_t *out) {
   *out = ring[(ring_head - 1 - (uint32_t)back) % RING];
   return 0;
 }
+uint32_t can_rx_seq(void) { return ring_head; }
+int can_at(uint32_t seq, can_frame_t *out) {
+  uint32_t head = ring_head;
+  if ((int32_t)(head - seq) <= 0 || head - seq > RING) return -1;   // not arrived yet, or already overwritten
+  *out = ring[seq % RING];
+  if (ring_head - seq > RING) return -1;                            // overwritten while we copied
+  return 0;
+}
+
 void can_frame_text(const can_frame_t *f, char *out, size_t n) {
   char d[32] = ""; size_t p = 0;
   for (int i = 0; i < f->len && i < 8; i++) p += (size_t)snprintf(d + p, sizeof d - p, "%02X ", f->data[i]);

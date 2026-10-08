@@ -4,6 +4,7 @@
 #include "storage.h"
 #include "vitals.h"
 #include "canbus.h"
+#include "obd.h"
 #include "usb_device.h"
 #include "video.h"
 #include "version.h"
@@ -265,9 +266,23 @@ static void clock_update(int full) {
 // ---------------------------------------------------------------- CAN monitor
 static void can_update(int full) {
   char b[96];
+  if (obd_count() > 0) {   // show the last Mode-03 scan instead of the raw monitor (Cd, or the page action on a live bus)
+    if (full) gfx_fill(0, STATUS_H, LCD_W, LCD_H - STATUS_H, C_BG);
+    gfx_text(8, 32, 1, C_ACCENT, C_BG, "Stored DTCs - OBD-II Mode 03");
+    gfx_hline(8, 58, LCD_W - 16, C_LINE);
+    int y = 64;
+    for (int i = 0; i < obd_count() && i < 14; i++) {
+      const char *c, *d; obd_get(i, &c, &d);
+      snprintf(b, sizeof b, "%-6s %s", c, d); if (strlen(b) > 72) b[72] = 0;
+      gfx_text(8, y, 1, C_TEXT, C_BG, b); y += 26;
+    }
+    snprintf(b, sizeof b, "%s   -   C / hold MAIN: rescan", obd_message());
+    gfx_text(8, STATUS_H + 432 - 24, 1, C_INFO, C_BG, b);
+    return;
+  }
   if (full) { gfx_fill(0, STATUS_H, LCD_W, LCD_H - STATUS_H, C_BG); gfx_text(8, 32, 1, C_INFO, C_BG, "  ID       LEN  DATA                          AGE"); gfx_hline(8, 58, LCD_W - 16, C_LINE); }
   if (!can_up()) snprintf(b, sizeof b, "CAN1 off  -  ESC _ C500 ESC \\ starts a 500 kbps listener (PA11 RX / PA12 TX)");
-  else snprintf(b, sizeof b, "CAN1 %lu kbps %s  frames %lu  rate %lu/s  errors %lu     ", (unsigned long)can_bitrate(), can_is_silent() ? "LISTEN-ONLY" : "NORMAL", (unsigned long)can_rx_count(), (unsigned long)can_rx_rate(), (unsigned long)can_err_count());
+  else snprintf(b, sizeof b, "CAN1 %lu kbps %s  frames %lu  rate %lu/s  err %lu  %s", (unsigned long)can_bitrate(), can_is_silent() ? "LISTEN-ONLY" : "NORMAL", (unsigned long)can_rx_count(), (unsigned long)can_rx_rate(), (unsigned long)can_err_count(), can_is_silent() ? "" : "- C: read DTCs");
   gfx_text(8, STATUS_H + 432 - 24, 1, C_TEXT, C_BG, b);
   for (int i = 0; i < 15; i++) {
     can_frame_t f; int y = 64 + i * 24;
@@ -275,6 +290,7 @@ static void can_update(int full) {
     else gfx_text(8, y, 1, C_DIM, C_BG, "                                                      ");
   }
 }
+void ui_can_refresh(void) { if (page == PAGE_CAN) can_update(1); }
 
 // ---------------------------------------------------------------- images
 static void images_scan(void) {
@@ -320,7 +336,7 @@ static void about_draw(void) {
     "  k<YYYYMMDDhhmmss> set clock  K clock  m vitals  S stats  x save",
     "  L<dir> list  R<file> cat  F<file> download  U<file> <n> upload",
     "  V<file> view BMP  Y<file> screenshot  Q<hex> <n> QSPI  q backup",
-    "  C<kbps> CAN listen  Cn<kbps> normal  Cs stats  Cx <id> <hex..>",
+    "  C<kbps> CAN listen  Cn<kbps> normal  Cs stats  Cx send  Cd DTCs",
     "  Dc <rgb>  Dr x y w h <rgb>  Dt x y s <rgb> text  (canvas page)",
     "  M usb drive mode  Mc usb serial  I raw image  T1-5 patterns  e",
     "  ot<theme> ol<4|6> os<slot> <tile> ov<n> <val> on<note> oc<slot>",
@@ -407,7 +423,10 @@ void ui_button(const btn_event_t *e) {
       case PAGE_TERM: console_clear(); break;
       case PAGE_IMAGES: ui_images_step(1); break;
       case PAGE_CLOCK: settings.clock_24h = !settings.clock_24h; clock_update(1); draw_bar(); break;
-      case PAGE_CAN: can_reset_stats(); can_update(1); break;
+      case PAGE_CAN:
+        if (can_up() && !can_is_silent()) { obd_scan(); can_update(1); ui_toast(obd_message()); }   // live bus: read DTCs
+        else { can_reset_stats(); obd_clear(); can_update(1); }                                       // otherwise clear/reset
+        break;
       case PAGE_CANVAS: gfx_clear(RGB(0, 0, 0)); break;
       case PAGE_VIDEO: video_leave(); page_enter(); break;
       case PAGE_ABOUT: ui_set_page(PAGE_TERM); app_run_explorer(); break;

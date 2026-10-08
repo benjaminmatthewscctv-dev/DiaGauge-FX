@@ -7,6 +7,7 @@
 #include "storage.h"
 #include "vitals.h"
 #include "canbus.h"
+#include "obd.h"
 #include "input.h"
 #include "ui.h"
 #include "usb_device.h"
@@ -259,6 +260,7 @@ static void help(void) {
       "  L<dir> list   R<file> cat   F<file> download   U<file> <bytes> upload raw   E<dir> mkdir   V<file> view BMP   Y<file> screenshot\r\n"
       "  Q<hexaddr> <len> QSPI hex dump   q<file> QSPI -> SD backup (64 MB)   N<dir> image folder\r\n"
       "  C<kbps> CAN listen-only   Cn<kbps> normal   Cs stats   Cx <id> <hex..> send   C0 off\r\n"
+      "  Cd read stored DTCs (OBD-II Mode 03; needs normal mode + /obd/dtc_english.csv on the card)\r\n"
       "  Dc <rgb>  Dr x y w h <rgb>  Do x y w h <rgb>  Dl x1 y1 x2 y2 <rgb>  Dt x y scale <rgb> text  Db x y w h pct <rgb>\r\n"
       "  M usb mass-storage   Mc usb serial   Mb boot as drive on/off   I raw 800x480 BGR image   T1-5 patterns\r\n"
       "  J<len> JPEG frame (video / 2nd monitor, ack '.')   P<file> play MJPEG AVI   p stop   j leave video page\r\n"
@@ -445,6 +447,12 @@ static void apc_handler(const char *cmd) {
       while (n < 8) { s = skipsp(s); if (!*s) break; d[n++] = (uint8_t)strtoul(s, (char **)&s, 16); }
       int r = can_send(id, id > 0x7FF, d, (uint8_t)n);
       snprintf(line, sizeof line, "CAN send %lX [%d]: %s\r\n", (unsigned long)id, n, r == 0 ? "queued" : r == -2 ? "refused (listen-only; use Cn<kbps>)" : "failed"); say(line);
+    } else if (*a == 'd') {   // Cd: OBD-II Mode 03 stored-DTC read (needs normal mode)
+      int r = obd_scan();
+      snprintf(line, sizeof line, "%s\r\n", obd_message()); say(line);
+      for (int i = 0; i < obd_count(); i++) { const char *c, *d; obd_get(i, &c, &d); snprintf(line, sizeof line, "  %-6s %s\r\n", c, d); say(line); }
+      if (ui_page() == PAGE_CAN) ui_can_refresh();
+      (void)r;
     } else {
       int normal = *a == 'n'; if (normal) a++;
       uint32_t k = strtoul(a, 0, 10);

@@ -15,5 +15,7 @@ uint32_t can_err_count(void);
 uint32_t can_bitrate(void);
 int  can_is_silent(void);
 int  can_last(int back, can_frame_t *out);        // back = 0 newest .. 15 oldest; 0 = ok
+uint32_t can_rx_seq(void);                        // total frames ever received (monotonic producer sequence)
+int  can_at(uint32_t seq, can_frame_t *out);      // the frame at an absolute sequence, if still in the 16-deep ring; -1 if gone/not yet
 void can_reset_stats(void);
 void can_frame_text(const can_frame_t *f, char *out, size_t n);

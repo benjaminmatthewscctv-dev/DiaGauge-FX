@@ -28,6 +28,7 @@ const char *ui_page_name(int p);
 void ui_next_page(void);
 void ui_prev_page(void);
 void ui_tick(void);                                  // call from the main loop
+void ui_can_refresh(void);                           // repaint the CAN page (after a Mode 03 DTC scan)
 void ui_button(const btn_event_t *e);
 void ui_activity(void);                              // any user/host input: undim, restart the idle timer
 void ui_toast(const char *msg);                      // transient message in the status bar
