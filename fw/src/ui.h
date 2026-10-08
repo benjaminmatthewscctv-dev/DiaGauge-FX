@@ -8,6 +8,19 @@
 enum { PAGE_DASH = 0, PAGE_TERM, PAGE_IMAGES, PAGE_CLOCK, PAGE_CAN, PAGE_CANVAS, PAGE_VIDEO, PAGE_ABOUT, PAGE_COUNT };
 #define STATUS_H 24
 
+// dashboard tiles (settings.tiles[] holds one per slot; 2x2 or 3x2 grid)
+enum { TILE_SYSTEM = 0, TILE_STORAGE, TILE_LINKS, TILE_INPUTS, TILE_CLOCK, TILE_TEMP, TILE_VOLTS,
+       TILE_HOST1, TILE_HOST2, TILE_HOST3, TILE_HOST4, TILE_NOTE, TILE_UPTIME, TILE_COUNT };
+const char *ui_tile_name(int t);
+int  ui_tile_find(const char *name);                  // name or number; -1 if unknown
+int  ui_set_theme(int idx);                           // applies, stores in settings, redraws; -1 if out of range
+int  ui_set_layout(int tiles);                        // 4 or 6
+int  ui_set_tile(int slot, int type);                 // slot 0-5
+int  ui_host_value(int n, float value, float max, const char *label, const char *unit);   // n 0-3 -> host1..host4 dials
+void ui_note(const char *text);                       // '|' starts a new line
+void ui_host_clear(int n);                            // back to the "waiting for host" state
+const char *ui_note_text(void);
+
 void ui_init(void);
 void ui_set_page(int p);
 int  ui_page(void);

@@ -262,6 +262,7 @@ int qspi_backup_to_sd(const char *path, uint32_t bytes, line_cb cb) {
 }
 
 // ============================================================ settings
+#include "theme.h"
 settings_t settings;
 static uint32_t crc32(const uint8_t *p, size_t n) {
   uint32_t c = 0xFFFFFFFFu;
@@ -274,6 +275,10 @@ void settings_defaults(void) {
   settings.backlight = 40; settings.page = 0; settings.dim_secs = 120; settings.dim_pct = 5; settings.slideshow_secs = 0;
   settings.can_kbps = 500; settings.can_normal = 0; settings.usb_msc = 0; settings.clock_24h = 1; settings.explore_at_boot = 0;
   strcpy(settings.imgdir, "/images");
+  settings.version = 2; settings.theme = 0; settings.layout = 4;
+  static const uint8_t T[6] = { 0, 1, 2, 3, 4, 5 };        // system, storage, links, inputs, clock, temp (ui.h TILE_* order)
+  memcpy(settings.tiles, T, 6);
+  memcpy(settings.custom, theme_colors(0), sizeof settings.custom);   // custom palette starts as the default (deck) theme
 }
 int settings_load(void) {
   settings_t s;

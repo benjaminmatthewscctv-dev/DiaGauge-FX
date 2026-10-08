@@ -6,19 +6,24 @@
 #define GFX_TRANSPARENT 0xFF000000u     // "no background" for text
 #define RGB(r, g, b)    ((uint32_t)(((r) << 16) | ((g) << 8) | (b)))
 
-// palette shared with the UI
-#define C_BG      RGB(16, 20, 24)
-#define C_PANEL   RGB(28, 34, 40)
-#define C_LINE    RGB(60, 70, 80)
-#define C_TEXT    RGB(200, 208, 216)
-#define C_DIM     RGB(110, 120, 130)
-#define C_ACCENT  RGB(80, 190, 110)
-#define C_WARN    RGB(255, 200, 80)
-#define C_BAD     RGB(255, 100, 90)
-#define C_INFO    RGB(120, 180, 255)
-#define C_WHITE   RGB(245, 248, 250)
+// palette shared with the UI: the live theme (theme.c fills it; slate at boot)
+extern uint32_t theme_c[11];
+#define C_BG      theme_c[0]
+#define C_PANEL   theme_c[1]
+#define C_HEAD    theme_c[2]
+#define C_LINE    theme_c[3]
+#define C_TEXT    theme_c[4]
+#define C_DIM     theme_c[5]
+#define C_ACCENT  theme_c[6]
+#define C_WARN    theme_c[7]
+#define C_BAD     theme_c[8]
+#define C_INFO    theme_c[9]
+#define C_WHITE   theme_c[10]
+void gfx_set_palette(const uint32_t *c11);
 
 void gfx_init(void);
+// ring segment: centre, outer radius, ring thickness, angles in degrees clockwise from 3 o'clock (a0 <= a1, sweep <= 360)
+void gfx_arc(int cx, int cy, int r, int thick, int a0, int a1, uint32_t c);
 void gfx_set_target(uint32_t fb_addr);   // draw into another buffer (default: the visible one at SDRAM_BASE)
 void gfx_set_nomaint(int on);            // skip cache maintenance after DMA2D blits (video strips)
 void gfx_fill(int x, int y, int w, int h, uint32_t c);

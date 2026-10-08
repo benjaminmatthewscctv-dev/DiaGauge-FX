@@ -6,6 +6,10 @@
 #include <string.h>
 #include <stdio.h>
 
+uint32_t theme_c[11] = { RGB(16,20,24), RGB(28,34,40), RGB(36,44,52), RGB(60,70,80), RGB(200,208,216), RGB(110,120,130),
+                         RGB(80,190,110), RGB(255,200,80), RGB(255,100,90), RGB(120,180,255), RGB(245,248,250) };   // slate until a theme is applied
+void gfx_set_palette(const uint32_t *c11) { for (int i = 0; i < 11; i++) theme_c[i] = c11[i] & 0xFFFFFFu; }
+
 static volatile uint8_t *FB = (volatile uint8_t *)SDRAM_BASE;   // current drawing target
 static DMA2D_HandleTypeDef hdma2d;
 static int dma2d_ok = 0;
@@ -100,6 +104,39 @@ void gfx_blit_bgr(int x, int y, int w, int h, const uint8_t *bgr, int src_stride
     if (HAL_DMA2D_Start(&hdma2d, (uint32_t)src, (uint32_t)FB + ((uint32_t)y * LCD_W + x) * 3, (uint32_t)w, (uint32_t)h) == HAL_OK) { HAL_DMA2D_PollForTransfer(&hdma2d, 500); if (!nomaint) SCB_CleanInvalidateDCache(); return; }
   }
   for (int yy = 0; yy < h; yy++) memcpy((void *)(FB + (((uint32_t)y + yy) * LCD_W + x) * 3), src + (uint32_t)yy * src_stride_px * 3, (size_t)w * 3);
+}
+
+// Ring segment by scanning the bounding box: radius test plus a sector test done with integer cross products against the
+// start and end direction vectors (no per-pixel trig). Sweeps over 180 degrees test the complementary sector instead.
+void gfx_arc(int cx, int cy, int r, int thick, int a0, int a1, uint32_t c) {
+  if (r <= 0 || thick <= 0) return;
+  if (thick > r) thick = r;
+  int sweep = a1 - a0;
+  if (sweep <= 0) return;
+  if (sweep >= 360) sweep = 360;
+  // sin/cos of the two angles, scaled by 1024, from a 91-entry quarter table (screen y points down: clockwise = increasing angle)
+  static const int16_t SIN[91] = { 0,18,36,54,71,89,107,125,143,160,178,195,213,230,248,265,282,299,316,333,350,367,384,400,416,433,449,465,481,496,512,527,543,558,573,587,602,616,630,644,658,672,685,698,711,724,737,749,761,773,784,796,807,818,828,839,849,859,868,878,887,896,904,912,920,928,935,943,949,956,962,968,974,979,984,989,994,998,1002,1005,1008,1011,1014,1016,1018,1020,1022,1023,1023,1024,1024 };
+  #define SN(a) ((a) % 360 < 90 ? SIN[(a) % 360] : (a) % 360 < 180 ? SIN[180 - (a) % 360] : (a) % 360 < 270 ? -SIN[(a) % 360 - 180] : -SIN[360 - (a) % 360])
+  #define CS(a) SN((a) + 90)
+  int n0 = ((a0 % 360) + 360) % 360, n1 = n0 + sweep;
+  int sx = CS(n0), sy = SN(n0), ex = CS(n1), ey = SN(n1);
+  int r2o = r * r, r2i = (r - thick) * (r - thick), full = sweep >= 360, small = sweep <= 180;
+  for (int dy = -r; dy <= r; dy++) {
+    int yy = cy + dy; if (yy < 0 || yy >= LCD_H) continue;
+    for (int dx = -r; dx <= r; dx++) {
+      int xx = cx + dx; if (xx < 0 || xx >= LCD_W) continue;
+      int d2 = dx * dx + dy * dy; if (d2 > r2o || d2 < r2i) continue;
+      if (!full) {
+        long cs = (long)sx * dy - (long)sy * dx;     // cross(start, p) >= 0: p is clockwise of start
+        long ce = (long)dx * ey - (long)dy * ex;     // cross(p, end)  >= 0: p is anticlockwise of end
+        int in = small ? (cs >= 0 && ce >= 0) : !(cs < 0 && ce < 0);
+        if (!in) continue;
+      }
+      volatile uint8_t *p = FB + ((uint32_t)yy * LCD_W + xx) * 3; p[0] = (uint8_t)c; p[1] = (uint8_t)(c >> 8); p[2] = (uint8_t)(c >> 16);
+    }
+  }
+  #undef SN
+  #undef CS
 }
 
 void gfx_bar(int x, int y, int w, int h, int pct, uint32_t fg, uint32_t bg) {

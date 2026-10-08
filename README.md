@@ -151,6 +151,30 @@ bootloader by itself: no jumper, no power-cycling.
 `python tools/gauge_link.py link-update link/gauge_link/build/gauge_link.ino.bin` over WiFi. The RGB LED: green = WiFi up,
 blue = WiFi off because a USB program has the display, red = flashing or a bootloader session.
 
+## Dashboard themes and tiles (firmware 1.4/1.5, 2026-09-24/25)
+The dashboard is a grid of tiles, 2x2 or 3x2, drawn in one of eight colour themes. Every page follows the theme. The DeckD phone
+app (2.1+) has a **Dashboard designer** screen that drives all of this over USB or deckhub; below is the command surface it uses.
+
+- **Themes:** deck (default: phosphor green on black), slate (the original look), amber, neon, forest, ocean, paper (light),
+  custom. On the dashboard the **C button steps through them**; hold MAIN to save. From a host: `ESC _ ot<name|n> ESC \` or
+  `deck.py theme neon`.
+- **State in one line:** `og` (`deck.py dash`) reports theme, layout, tiles, the live and custom palettes, the option lists and the
+  note, so a designer can load what the display is showing.
+- **Host dial reset:** `ov<n> clear` (`deck.py value 1 clear`) puts a dial back to "waiting for host".
+- **Layout:** `ol4` (2x2, 388 px tiles) or `ol6` (3x2, 256 px tiles); `deck.py layout 6`.
+- **Tiles:** `os<slot 1-6> <tile>`; `deck.py tile 4 host1`. Types: `system storage links inputs clock temp volts host1 host2 host3
+  host4 note uptime`. `temp`, `volts` and `host1-4` are 270-degree dials; `note` shows host text; `clock` and `uptime` are large.
+- **Host dials:** `ov<1-4> <value> [max] [label words][|unit]`, e.g. `deck.py value 1 12.3 80 "GPS fix 9 sats|mph"` (1.6: the label
+  may contain spaces; a `|` splits off the unit). Values live in RAM only. deckhub's gauge-display `tiles` mode feeds host1 with the
+  UNO Q's GPS and the note tile with the deck's connection info (see AI-Cyberdeck/pi/gauge-display).
+- **Note tile:** `on<text>` with `|` for a new line; `deck.py note "line one|line two"`.
+- **Custom palette:** `oc<slot> <rrggbb>` sets one of `bg panel head line text dim accent warn bad info white` and switches to the
+  custom theme; `oc` alone lists the current values. `deck.py color accent 00ffaa`.
+- `x` (or hold MAIN on the dashboard) saves theme, layout, tiles and the custom palette to QSPI. Settings are now version 2: a
+  gauge coming from 1.3 starts on defaults once and needs one save.
+- Checking a layout without looking at the panel: `deck.py shot /a.bmp`, wait ~8 s, `deck.py get /a.bmp a.bmp`. In Git Bash set
+  `MSYS_NO_PATHCONV=1` so card paths are not rewritten into Windows paths.
+
 ## Incident log
 - 2026-09-18: a broken jumper wire on the return path made a flash abort after the erase opcode was sent; the bootloader then consumed later traffic as parameters and ended up with readout protection level 1 (all reads/erases NACKed while GET still worked). Fixed with the bootloader's readout-unprotect (0x92): mass erase, RDP back to 0xAA, reflash. Lesson: replace suspect jumper wires, keep one held-open session per flash, and loopback-test the bridge (open with 7 data bits = internal loopback, 5 data bits = status report) before blaming firmware.
 

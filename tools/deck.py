@@ -17,6 +17,16 @@ ESC _ <cmd> ESC \\ command, so it also works from any terminal program.
   python deck.py can 500 | can off | can stats | can send 123 de ad be ef
   python deck.py usb msc|cdc                  switch the gauge's USB-C between drive and serial
   python deck.py vitals | stats | save | explore | backlight 4
+  python deck.py dash                         print the dashboard state (theme, layout, tiles, palettes) in one line
+  python deck.py theme [deck|slate|amber|neon|forest|ocean|paper|custom]   dashboard theme (no name = list)
+  python deck.py value 1 clear                put a host dial back to "waiting for host"
+  python deck.py layout 4|6                   dashboard grid: 2x2 or 3x2 tiles
+  python deck.py tile 3 temp                  put a tile in slot 1-6 (no args = list tiles); system storage links inputs
+                                              clock temp volts host1-4 note uptime
+  python deck.py value 1 72.5 100 "boost pressure|psi"   drive a host1..host4 dial: value [max] [label words][|unit]
+  python deck.py note "line one|line two"     text for the note tile
+  python deck.py color accent 00ffaa          set one custom-palette colour (bg panel head line text dim accent warn bad info white)
+  (then deck.py save keeps theme, layout and tiles across power cycles)
   python deck.py raw "<cmd>"                  any other command, e.g. raw "N/pics"
   python deck.py flash fw/.pio/build/diagauge/firmware.bin   self-update over USB/serial, no jumper needed
   python deck.py stream screen [--fps=15 --q=60]              second monitor: mirror this PC's screen (letterboxed to 800x480)
@@ -279,6 +289,13 @@ def main():
     elif cmd == "save": apc(s, "x"); drain(s)
     elif cmd == "explore": apc(s, "e"); drain(s, 12.0)
     elif cmd == "backlight": apc(s, "b" + args[1]); drain(s)
+    elif cmd == "dash": apc(s, "og"); drain(s)
+    elif cmd == "theme": apc(s, "ot" + (args[1] if len(args) > 1 else "")); drain(s)
+    elif cmd == "layout": apc(s, "ol" + args[1]); drain(s)
+    elif cmd == "tile": apc(s, "os%s %s" % (args[1], args[2]) if len(args) > 2 else "os"); drain(s)
+    elif cmd == "value": apc(s, "ov" + " ".join(args[1:])); drain(s)
+    elif cmd == "note": apc(s, "on" + " ".join(args[1:])); drain(s)
+    elif cmd == "color": apc(s, "oc%s %s" % (args[1], args[2]) if len(args) > 2 else "oc"); drain(s)
     elif cmd == "raw": apc(s, args[1]); drain(s, 1.0)
     elif cmd == "flash": cmd_flash(s, args[1])
     elif cmd == "stream": cmd_stream(s, args[1])

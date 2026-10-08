@@ -20,6 +20,7 @@
 #include <stdlib.h>
 
 #define FW_NAME "m9 full suite, v" FW_VERSION
+#include "theme.h"
 
 static UART_HandleTypeDef huart1, huart3;
 static char clk_note[64] = "HSE 25 MHz";
@@ -265,7 +266,8 @@ static void help(void) {
       "  H identify: one machine-readable line with the firmware version, build and limits\r\n"
       "  O<text> notice in the status bar for 3 s, without leaving the page (dash, terminal, clock, CAN, about)\r\n"
       "  B<1|2|4|9|7|8> baud 115200/230400/460800/921600/2M/4M   e explorer   i/r soft-I2C hunts   t/u/X touch   z<idx> tone\r\n"
-      "  s SDRAM test   h<idx>/l<idx> drive output pin   p/P PA4 high/low   v<hex> polarity   f<0-9> pixel clock\r\n");
+      "  s SDRAM test   h<idx>/l<idx> drive output pin   p/P PA4 high/low   v<hex> polarity   f<0-9> pixel clock\r\n"
+      "  o? dashboard: og state  ot<theme> ol<4|6> os<slot> <tile> ov<1-4> <value> [max] [label] [unit] | ov<n> clear  on<note> oc<slot> <rrggbb>\r\n");
 }
 
 // ---- Bluetooth module on USART2 (PA2 TX / PA3 RX). The stock firmware drove a BLE module there with AT commands (AT+SCAN,
@@ -389,6 +391,52 @@ static void apc_handler(const char *cmd) {
     }
   } break;
   case 'q': qspi_backup_to_sd(*a ? a : "/qspi_backup.bin", 64u * 1024u * 1024u, report); break;
+  case 'o': {   // dashboard options: ot theme, ol layout, os slot tile, ov host value, on note, oc custom colour
+    const char *s = skipsp(a + 1);
+    switch (*a) {
+      case 't': { int i = theme_find(s);
+        if (i < 0) { say("themes:"); for (int k = 0; k < THEME_COUNT; k++) { snprintf(line, sizeof line, " %d=%s%s", k, theme_name(k), k == settings.theme ? "*" : ""); say(line); } say("   (ot<name|n>; C button on the dashboard steps them)\r\n"); }
+        else { ui_set_theme(i); snprintf(line, sizeof line, "theme -> %s\r\n", theme_name(i)); say(line); } } break;
+      case 'l': { int n = atoi(s); if (ui_set_layout(n) < 0) say("layout: ol4 (2x2 tiles) or ol6 (3x2 tiles)\r\n"); else { snprintf(line, sizeof line, "layout -> %d tiles\r\n", n); say(line); } } break;
+      case 's': { int slot = nextint(&s) - 1; s = skipsp(s); int t = ui_tile_find(s);
+        if (slot < 0 || slot > 5 || t < 0) {
+          say("tiles:"); for (int k = 0; k < TILE_COUNT; k++) { snprintf(line, sizeof line, " %s", ui_tile_name(k)); say(line); }
+          say("\r\nslots:"); for (int k = 0; k < 6; k++) { snprintf(line, sizeof line, " %d=%s", k + 1, ui_tile_name(settings.tiles[k])); say(line); }
+          say("\r\nusage: os<slot 1-6> <tile>\r\n");
+        } else { ui_set_tile(slot, t); snprintf(line, sizeof line, "slot %d -> %s\r\n", slot + 1, ui_tile_name(t)); say(line); } } break;
+      case 'g': {   // one machine-readable line with the whole dashboard state, for the phone app's designer
+        snprintf(line, sizeof line, "dash theme=%s layout=%d tiles=", theme_name(settings.theme), settings.layout == 6 ? 6 : 4); say(line);
+        for (int k = 0; k < 6; k++) { snprintf(line, sizeof line, "%s%s", k ? "," : "", ui_tile_name(settings.tiles[k])); say(line); }
+        say(" colors="); for (int i = 0; i < TC_COUNT; i++) { snprintf(line, sizeof line, "%s%06lX", i ? "," : "", (unsigned long)theme_c[i]); say(line); }
+        say(" custom="); for (int i = 0; i < TC_COUNT; i++) { snprintf(line, sizeof line, "%s%06lX", i ? "," : "", (unsigned long)settings.custom[i]); say(line); }
+        say(" themes="); for (int k = 0; k < THEME_COUNT; k++) { snprintf(line, sizeof line, "%s%s", k ? "," : "", theme_name(k)); say(line); }
+        say(" tiletypes="); for (int k = 0; k < TILE_COUNT; k++) { snprintf(line, sizeof line, "%s%s", k ? "," : "", ui_tile_name(k)); say(line); }
+        say(" slots="); for (int i = 0; i < TC_COUNT; i++) { snprintf(line, sizeof line, "%s%s", i ? "," : "", theme_slot_name(i)); say(line); }
+        snprintf(line, sizeof line, " backlight=%u note=%s\r\n", settings.backlight, ui_note_text()); say(line);
+      } break;
+      case 'v': { int n = nextint(&s) - 1; s = skipsp(s); char *e;
+        if (n >= 0 && n <= 3 && (strncmp(s, "clear", 5) == 0 || (*s == '-' && (s[1] == 0 || s[1] == ' ')))) { ui_host_clear(n); snprintf(line, sizeof line, "host%d cleared\r\n", n + 1); say(line); break; }
+        float v = strtof(s, &e);
+        if (n < 0 || n > 3 || e == s) { say("usage: ov<1-4> <value> [max] [label words][|unit]  |  ov<n> clear   (host1..host4 dial tiles)\r\n"); break; }
+        s = skipsp(e); float mx = 100;
+        if (*s == '-' || *s == '.' || (*s >= '0' && *s <= '9')) { mx = strtof(s, &e); s = skipsp(e); }
+        // the rest of the line is the label, spaces allowed; "label|unit" splits off a unit for the number
+        char label[20] = "", unit[6] = ""; int k = 0;
+        while (*s && *s != '|' && k < 19) { if ((uint8_t)*s >= 32) label[k++] = *s; s++; }   // control characters (a host's CR/LF) dropped
+        label[k] = 0;
+        while (k > 0 && label[k - 1] == ' ') label[--k] = 0;
+        while (*s && *s != '|') s++;
+        if (*s == '|') { s = skipsp(s + 1); k = 0; while (*s && *s != ' ' && k < 5) { if ((uint8_t)*s >= 32) unit[k++] = *s; s++; } unit[k] = 0; }
+        ui_host_value(n, v, mx, label, unit); snprintf(line, sizeof line, "host%d <- %s\r\n", n + 1, skipsp(a + 2)); say(line); } break;
+      case 'n': ui_note(s); say("note set\r\n"); break;
+      case 'c': { char tok[10] = ""; int k = 0; while (*s && *s != ' ' && k < 9) tok[k++] = *s++; tok[k] = 0; s = skipsp(s); int slot = theme_slot_find(tok);
+        if (slot < 0 || !*s) {
+          say("custom palette (oc<slot> <rrggbb>, switches to the custom theme):\r\n");
+          for (int i = 0; i < TC_COUNT; i++) { snprintf(line, sizeof line, "  %d %-7s %06lX\r\n", i, theme_slot_name(i), (unsigned long)settings.custom[i]); say(line); }
+        } else { settings.custom[slot] = hexcol(&s); ui_set_theme(THEME_CUSTOM); snprintf(line, sizeof line, "custom %s -> %06lX (theme custom)\r\n", theme_slot_name(slot), (unsigned long)settings.custom[slot]); say(line); } } break;
+      default: say("dashboard: og state | ot<theme> themes | ol<4|6> layout | os<slot> <tile> | ov<1-4> <value> [max] [label] [unit] | ov<n> clear | on<text> note | oc<slot> <rrggbb> custom colour | x saves\r\n"); break;
+    }
+  } break;
   case 'C': {
     if (*a == 's') { snprintf(line, sizeof line, "CAN: %s %lu kbps %s, %lu frames, %lu/s, %lu errors\r\n", can_up() ? "up" : "off", (unsigned long)can_bitrate(), can_is_silent() ? "listen-only" : "normal", (unsigned long)can_rx_count(), (unsigned long)can_rx_rate(), (unsigned long)can_err_count()); say(line);
       for (int i = 0; i < 16; i++) { can_frame_t f; if (can_last(i, &f)) break; char ft[64]; can_frame_text(&f, ft, sizeof ft); snprintf(line, sizeof line, "  %s\r\n", ft); say(line); } }

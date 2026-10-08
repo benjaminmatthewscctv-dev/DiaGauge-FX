@@ -7,8 +7,10 @@
 #include "usb_device.h"
 #include "video.h"
 #include "version.h"
+#include "theme.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 void console_set_visible(int on); void console_redraw(void); void console_clear(void);
 void backlight_set(unsigned percent);
@@ -33,70 +35,217 @@ static void draw_bar(void) {
   if (HAL_GetTick() < toast_until) gfx_text(8, 0, 1, C_WARN, C_PANEL, toast);
   else gfx_text(8, 0, 1, C_ACCENT, C_PANEL, PAGE_NAMES[page]);
   if (rtc_get(&t) == 0) { rtc_format(&t, b, sizeof b, 0, settings.clock_24h); gfx_text_center(0, 1, rtc_valid() ? C_TEXT : C_DIM, C_PANEL, b); }
-  snprintf(b, sizeof b, "SD %s  %s  CAN %s  BL %u%%", sd_mounted() ? "ok" : "--", usb_status_short(), can_up() ? (can_rx_rate() ? "rx" : "on") : "--", settings.backlight);
+  snprintf(b, sizeof b, "SD %s %s CAN %s BL %u%%", sd_mounted() ? "ok" : "--", usb_status_short(), can_up() ? (can_rx_rate() ? "rx" : "on") : "--", settings.backlight);   // single spaces: keeps clear of the centred clock
   gfx_text_right(LCD_W - 8, 0, 1, C_DIM, C_PANEL, b);
 }
 
-// key/value line inside a panel; value padded so a shorter new value wipes the old one
-static void kv(int x, int y, const char *k, const char *v, uint32_t vc) {
-  char pad[40]; snprintf(pad, sizeof pad, "%-21.21s", v);
+// key/value line inside a tile of width w; the value is padded to the tile so a shorter new value wipes the old one
+static void kvw(int x, int y, int w, const char *k, const char *v, uint32_t vc) {
+  char pad[40]; int n = (w - 24) / 12 - (int)strlen(k); if (n < 1) n = 1; if (n > 39) n = 39;
+  snprintf(pad, sizeof pad, "%-*.*s", n, n, v);
   int x2 = gfx_text(x, y, 1, C_DIM, C_PANEL, k);
   gfx_text(x2, y, 1, vc, C_PANEL, pad);
 }
-static void panel(int x, int y, int w, int h, const char *title) {
+// tile frame: panel, header band in the theme's head colour with a 3 px stripe and title in the tile's own colour
+static void panel(int x, int y, int w, int h, const char *title, uint32_t col) {
   gfx_fill(x, y, w, h, C_PANEL); gfx_rect(x, y, w, h, C_LINE);
-  gfx_fill(x + 1, y + 1, w - 2, 26, RGB(36, 44, 52));
-  gfx_text(x + 10, y + 2, 1, C_INFO, RGB(36, 44, 52), title);
+  gfx_fill(x + 1, y + 1, w - 2, 28, C_HEAD); gfx_fill(x + 1, y + 1, w - 2, 3, col);
+  gfx_text(x + 10, y + 4, 1, col, C_HEAD, title);
+}
+// float to text without printf's %f (not linked): dec = 0..2 decimals
+static void fmtf(char *out, size_t n, float v, int dec) {
+  int neg = v < 0; if (neg) v = -v;
+  long scale = dec >= 2 ? 100 : dec == 1 ? 10 : 1; long t = (long)(v * (float)scale + 0.5f);
+  if (dec) snprintf(out, n, "%s%ld.%0*ld", neg ? "-" : "", t / scale, dec, t % scale); else snprintf(out, n, "%s%ld", neg ? "-" : "", t);
+}
+static void uptime_text(char *v, size_t n, uint32_t s) {
+  snprintf(v, n, "%lud %02lu:%02lu:%02lu", (unsigned long)(s / 86400), (unsigned long)(s / 3600 % 24), (unsigned long)(s / 60 % 60), (unsigned long)(s % 60));
 }
 
-// ---------------------------------------------------------------- dashboard
+// ---------------------------------------------------------------- dashboard: a themed grid of tiles
+static const char *TILE_NAMES[TILE_COUNT] = { "system", "storage", "links", "inputs", "clock", "temp", "volts", "host1", "host2", "host3", "host4", "note", "uptime" };
+const char *ui_tile_name(int t) { return (t >= 0 && t < TILE_COUNT) ? TILE_NAMES[t] : "?"; }
+int ui_tile_find(const char *n) {
+  if (!n || !*n) return -1;
+  if (*n >= '0' && *n <= '9') { int i = atoi(n); return (i >= 0 && i < TILE_COUNT) ? i : -1; }
+  for (int i = 0; i < TILE_COUNT; i++) if (strncmp(n, TILE_NAMES[i], strlen(TILE_NAMES[i])) == 0) return i;
+  return -1;
+}
+typedef struct { float value, max; char label[20], unit[6]; uint8_t set; } hostv_t;
+static hostv_t hostv[4];
+static char note_text[120];
+
+static int ntiles(void) { return settings.layout == 6 ? 6 : 4; }
+static void tile_rect(int i, int *x, int *y, int *w, int *h) {
+  int cols = ntiles() == 6 ? 3 : 2;
+  *w = cols == 3 ? 256 : 388; *h = 216;
+  *x = 8 + (i % cols) * (*w + 8); *y = 32 + (i / cols) * 224;
+}
+static uint32_t tile_color(int i) { static const int idx[6] = { 9, 6, 7, 9, 6, 7 }; return theme_c[idx[i % 6]]; }   // info, accent, warn ...
+
+// a 270-degree dial: track ring, value ring in `col`, big number and a label inside
+static void dial(int x, int y, int w, int h, float v, float lo, float hi, const char *big, const char *label, uint32_t col) {
+  // ring centred a little high so the label fits under its open bottom (the arc ends at 45 degrees: nothing below cy + 0.71 r)
+  int cx = x + w / 2, cy = y + 32 + (h - 32) / 2 - 4;
+  int r = ((w < h - 32) ? w : h - 32) / 2 - 10; if (r > 82) r = 82;
+  float f = (hi > lo) ? (v - lo) / (hi - lo) : 0; if (f < 0) f = 0; if (f > 1) f = 1;
+  gfx_arc(cx, cy, r, 14, 135, 405, C_LINE);
+  int sweep = (int)(270.0f * f + 0.5f);
+  if (sweep > 0) gfx_arc(cx, cy, r, 14, 135, 135 + sweep, col);
+  int hw = r - 20;                                                                // inner chord at the number rows
+  gfx_fill(cx - hw, cy - 26, 2 * hw, 52, C_PANEL);
+  int sc = 2, bw = gfx_text_width(2, big);
+  if (bw > 2 * hw) { sc = 1; bw = gfx_text_width(1, big); }                      // long values drop to the small size
+  gfx_text(cx - bw / 2, cy - 24 + (sc == 1 ? 12 : 0), sc, C_WHITE, C_PANEL, big);
+  int ly = cy + r - 20, lhw = w / 2 - 12;                                         // label row: below the ring ends, full tile width
+  gfx_fill(cx - lhw, ly, 2 * lhw, 24, C_PANEL);
+  char lab[24]; int maxc = (2 * lhw) / 12; if (maxc > 23) maxc = 23; snprintf(lab, sizeof lab, "%.*s", maxc, label);
+  int lw = gfx_text_width(1, lab); gfx_text(cx - lw / 2, ly, 1, C_DIM, C_PANEL, lab);
+}
+
+static void tile_content(int i, int type, int x, int y, int w, int h) {
+  char v[48]; vitals_t vt; datetime_t t;
+  int cx = x + 12, cy = y + 34, dy = 26;
+  switch (type) {
+    case TILE_SYSTEM:
+      vitals_read(&vt);
+      kvw(cx, cy, w, "MCU     ", "STM32F769 200MHz", C_TEXT); cy += dy;
+      uptime_text(v, sizeof v, vt.uptime_s); kvw(cx, cy, w, "uptime  ", v, C_TEXT); cy += dy;
+      snprintf(v, sizeof v, "%lu.%03lu V", (unsigned long)(vt.vdda_mv / 1000), (unsigned long)(vt.vdda_mv % 1000)); kvw(cx, cy, w, "VDDA    ", v, vt.vdda_mv > 3100 ? C_ACCENT : C_WARN); cy += dy;
+      snprintf(v, sizeof v, "%ld C", (long)vt.temp_c); kvw(cx, cy, w, "core    ", v, vt.temp_c < 70 ? C_TEXT : C_BAD); cy += dy;
+      snprintf(v, sizeof v, "%lu mV", (unsigned long)vt.pc5_mv); kvw(cx, cy, w, "PC5     ", v, C_TEXT); cy += dy;
+      snprintf(v, sizeof v, "%u%% %s", settings.backlight, dimmed ? "(dim)" : ""); kvw(cx, cy, w, "backlt  ", v, C_TEXT); cy += dy;
+      kvw(cx, cy, w, "SDRAM   ", "32 MB @ C0000000", C_TEXT);
+      break;
+    case TILE_STORAGE: {
+      kvw(cx, cy, w, "microSD ", sd_status_text(), sd_mounted() ? C_ACCENT : C_WARN); cy += dy;
+      uint32_t tot = 0, fre = 0; char label[24] = "";
+      if (sd_mounted() && sd_fs_info(&tot, &fre, label, sizeof label) == 0) {
+        snprintf(v, sizeof v, "%lu/%lu MB", (unsigned long)fre, (unsigned long)tot); kvw(cx, cy, w, "free    ", v, C_TEXT); cy += dy;
+        kvw(cx, cy, w, "label   ", label[0] ? label : "(none)", C_TEXT); cy += dy;
+      } else { kvw(cx, cy, w, "free    ", "-", C_DIM); cy += dy; kvw(cx, cy, w, "label   ", "-", C_DIM); cy += dy; }
+      snprintf(v, sizeof v, "PG11 %s", sd_detect_pin() ? "high" : "low"); kvw(cx, cy, w, "card sw ", v, C_DIM); cy += dy;
+      uint8_t id[3] = {0}; if (qspi_ok()) qspi_id(id);
+      snprintf(v, sizeof v, qspi_ok() ? "64MB %02X%02X%02X" : "missing", id[0], id[1], id[2]); kvw(cx, cy, w, "QSPI    ", v, qspi_ok() ? C_ACCENT : C_BAD); cy += dy;
+      kvw(cx, cy, w, "imgdir  ", settings.imgdir, C_TEXT);
+    } break;
+    case TILE_LINKS:
+      snprintf(v, sizeof v, "%lu, %lu drop", (unsigned long)link_baud(), (unsigned long)link_dropped()); kvw(cx, cy, w, "J1 uart ", v, C_TEXT); cy += dy;
+      kvw(cx, cy, w, "USART3  ", "PC10/11 115200", C_TEXT); cy += dy;
+      kvw(cx, cy, w, "USB-C   ", usb_status_text(), usb_configured() ? C_ACCENT : C_DIM); cy += dy;
+      if (can_up()) snprintf(v, sizeof v, "%lu k %s", (unsigned long)can_bitrate(), can_is_silent() ? "listen" : "NORMAL"); else strcpy(v, "off");
+      kvw(cx, cy, w, "CAN1    ", v, can_up() ? C_TEXT : C_DIM); cy += dy;
+      snprintf(v, sizeof v, "%lu (%lu/s) %lu err", (unsigned long)can_rx_count(), (unsigned long)can_rx_rate(), (unsigned long)can_err_count()); kvw(cx, cy, w, "frames  ", v, can_err_count() ? C_WARN : C_DIM); cy += dy;
+      kvw(cx, cy, w, "BT uart ", "PA2/PA3 9600", C_DIM);
+      break;
+    case TILE_INPUTS:
+      snprintf(v, sizeof v, "M:%c A:%c B:%c C:%c", input_down(BTN_MAIN) ? '#' : '.', input_down(BTN_A) ? '#' : '.', input_down(BTN_B) ? '#' : '.', input_down(BTN_C) ? '#' : '.');
+      kvw(cx, cy, w, "buttons ", v, C_TEXT); cy += dy;
+      kvw(cx, cy, w, "touch   ", touch_present() ? "alive" : "silent", touch_present() ? C_ACCENT : C_DIM); cy += dy;
+      kvw(cx, cy, w, "RTC     ", rtc_valid() ? "set (LSE)" : "not set", rtc_valid() ? C_ACCENT : C_WARN); cy += dy;
+      snprintf(v, sizeof v, "%u s -> %u%%", settings.dim_secs, settings.dim_pct); kvw(cx, cy, w, "dim     ", v, C_DIM); cy += dy;
+      kvw(cx, cy, w, "C btn   ", "next theme", C_DIM); cy += dy;
+      kvw(cx, cy, w, "hold M  ", "save settings", C_DIM);
+      break;
+    case TILE_CLOCK: {
+      int sc = w >= 380 ? 3 : 2;
+      gfx_fill(x + 2, y + 30, w - 4, h - 32, C_PANEL);
+      if (rtc_get(&t)) { gfx_text(cx, cy + 40, 1, C_BAD, C_PANEL, "RTC unavailable"); break; }
+      rtc_format(&t, v, sizeof v, 0, settings.clock_24h);
+      int tw = gfx_text_width(sc, v); gfx_text(x + (w - tw) / 2, y + 60, sc, rtc_valid() ? C_WHITE : C_DIM, C_PANEL, v);
+      snprintf(v, sizeof v, "%04u-%02u-%02u", t.year, t.month, t.day);
+      tw = gfx_text_width(1, v); gfx_text(x + (w - tw) / 2, y + 60 + 24 * sc + 14, 1, C_INFO, C_PANEL, v);
+      if (!rtc_valid()) { tw = gfx_text_width(1, "clock not set"); gfx_text(x + (w - tw) / 2, y + h - 34, 1, C_WARN, C_PANEL, "clock not set"); }
+    } break;
+    case TILE_TEMP:
+      vitals_read(&vt); snprintf(v, sizeof v, "%ld C", (long)vt.temp_c);
+      dial(x, y, w, h, (float)vt.temp_c, 0, 100, v, "core temperature", vt.temp_c >= 85 ? C_BAD : vt.temp_c >= 70 ? C_WARN : C_ACCENT);
+      break;
+    case TILE_VOLTS:
+      vitals_read(&vt); fmtf(v, sizeof v, (float)vt.vdda_mv / 1000.0f, 2); strcat(v, "V");
+      dial(x, y, w, h, (float)vt.vdda_mv, 2500, 3600, v, "VDDA supply, volts", vt.vdda_mv < 3000 ? C_WARN : C_ACCENT);
+      break;
+    case TILE_HOST1: case TILE_HOST2: case TILE_HOST3: case TILE_HOST4: {
+      hostv_t *hv = &hostv[type - TILE_HOST1];
+      if (!hv->set) {
+        gfx_fill(x + 2, y + 30, w - 4, h - 32, C_PANEL);
+        // hints stay under 19 characters: a narrow tile holds 232 px of text and anything longer spills into the gap
+        gfx_text(cx, cy + 30, 1, C_DIM, C_PANEL, "waiting for host:");
+        snprintf(v, sizeof v, "ESC _ ov%d <value>", type - TILE_HOST1 + 1); gfx_text(cx, cy + 56, 1, C_DIM, C_PANEL, v);
+        gfx_text(cx, cy + 82, 1, C_DIM, C_PANEL, "[max] [label]");
+        break;
+      }
+      fmtf(v, sizeof v, hv->value, (hv->max <= 10) ? 2 : (hv->max <= 100) ? 1 : 0);
+      char lab[28]; snprintf(lab, sizeof lab, "%s%s%s", hv->label[0] ? hv->label : "host value", hv->unit[0] ? " " : "", hv->unit);
+      float f = hv->max > 0 ? hv->value / hv->max : 0;
+      dial(x, y, w, h, hv->value, 0, hv->max, v, lab, f >= 0.95f ? C_BAD : f >= 0.8f ? C_WARN : tile_color(i));
+    } break;
+    case TILE_NOTE: {
+      gfx_fill(x + 2, y + 30, w - 4, h - 32, C_PANEL);
+      int cols = (w - 24) / 12, line = 0; const char *p = note_text;
+      if (!*p) { gfx_text(cx, cy + 30, 1, C_DIM, C_PANEL, "ESC _ on<text>"); gfx_text(cx, cy + 56, 1, C_DIM, C_PANEL, "| = new line"); break; }
+      while (*p && line < 6) {
+        char seg[64]; int k = 0;
+        while (*p && *p != '|' && k < cols && k < 63) seg[k++] = *p++;
+        seg[k] = 0; if (*p == '|') p++;
+        gfx_text(cx, cy + line * dy, 1, line == 0 ? C_WHITE : C_TEXT, C_PANEL, seg); line++;
+      }
+    } break;
+    case TILE_UPTIME: {
+      vitals_read(&vt); int sc = w >= 380 ? 3 : 2; uint32_t days = vt.uptime_s / 86400;
+      gfx_fill(x + 2, y + 30, w - 4, h - 32, C_PANEL);
+      snprintf(v, sizeof v, "%02lu:%02lu:%02lu", (unsigned long)(vt.uptime_s / 3600 % 24), (unsigned long)(vt.uptime_s / 60 % 60), (unsigned long)(vt.uptime_s % 60));
+      int tw = gfx_text_width(sc, v); if (tw > w - 8) { sc = 1; tw = gfx_text_width(sc, v); }
+      gfx_text(x + (w - tw) / 2, y + 60, sc, C_WHITE, C_PANEL, v);
+      if (days) snprintf(v, sizeof v, "+ %lu day%s, since power-on", (unsigned long)days, days == 1 ? "" : "s"); else strcpy(v, "since power-on");
+      tw = gfx_text_width(1, v); gfx_text(x + (w - tw) / 2, y + 60 + 24 * sc + 14, 1, C_DIM, C_PANEL, v);
+    } break;
+  }
+}
+static void tile_draw(int i, int full) {
+  int x, y, w, h; tile_rect(i, &x, &y, &w, &h);
+  int type = settings.tiles[i] < TILE_COUNT ? settings.tiles[i] : TILE_SYSTEM;
+  if (full) { char title[24]; const char *n = TILE_NAMES[type]; int k = 0; for (; n[k] && k < 23; k++) title[k] = (n[k] >= 'a' && n[k] <= 'z') ? (char)(n[k] - 32) : n[k]; title[k] = 0; panel(x, y, w, h, title, tile_color(i)); }
+  tile_content(i, type, x, y, w, h);
+}
 static void dash_frame(void) {
   gfx_fill(0, STATUS_H, LCD_W, LCD_H - STATUS_H, C_BG);
-  panel(8, 32, 388, 212, "SYSTEM"); panel(404, 32, 388, 212, "STORAGE"); panel(8, 252, 388, 220, "LINKS"); panel(404, 252, 388, 220, "INPUTS");
+  for (int i = 0; i < ntiles(); i++) tile_draw(i, 1);
 }
-static void dash_update(void) {
-  char v[48]; vitals_t vt; vitals_read(&vt);
-  int x = 20, y = 64, dy = 26;
-  kv(x, y, "MCU       ", "STM32F769NI @ 200 MHz", C_TEXT); y += dy;
-  snprintf(v, sizeof v, "%lud %02luh %02lum %02lus", (unsigned long)(vt.uptime_s / 86400), (unsigned long)(vt.uptime_s / 3600 % 24), (unsigned long)(vt.uptime_s / 60 % 60), (unsigned long)(vt.uptime_s % 60));
-  kv(x, y, "uptime    ", v, C_TEXT); y += dy;
-  snprintf(v, sizeof v, "%lu.%03lu V", (unsigned long)(vt.vdda_mv / 1000), (unsigned long)(vt.vdda_mv % 1000)); kv(x, y, "VDDA      ", v, vt.vdda_mv > 3100 ? C_ACCENT : C_WARN); y += dy;
-  snprintf(v, sizeof v, "%ld C", (long)vt.temp_c); kv(x, y, "core temp ", v, vt.temp_c < 70 ? C_TEXT : C_BAD); y += dy;
-  snprintf(v, sizeof v, "%lu mV (%lu raw)", (unsigned long)vt.pc5_mv, (unsigned long)vt.pc5_raw); kv(x, y, "PC5 sense ", v, C_TEXT); y += dy;
-  snprintf(v, sizeof v, "%u%% %s", settings.backlight, dimmed ? "(dimmed)" : ""); kv(x, y, "backlight ", v, C_TEXT); y += dy;
-  kv(x, y, "SDRAM     ", "32 MB ok @ 0xC0000000", C_TEXT);
+static void dash_update(void) { for (int i = 0; i < ntiles(); i++) tile_draw(i, 0); }
 
-  x = 416; y = 64;
-  kv(x, y, "microSD   ", sd_status_text(), sd_mounted() ? C_ACCENT : C_WARN); y += dy;
-  uint32_t tot = 0, fre = 0; char label[24] = "";
-  if (sd_mounted() && sd_fs_info(&tot, &fre, label, sizeof label) == 0) {
-    snprintf(v, sizeof v, "%lu/%lu MB free", (unsigned long)fre, (unsigned long)tot); kv(x, y, "space     ", v, C_TEXT); y += dy;
-    kv(x, y, "label     ", label[0] ? label : "(none)", C_TEXT); y += dy;
-  } else { kv(x, y, "space     ", "-", C_DIM); y += dy; kv(x, y, "label     ", "-", C_DIM); y += dy; }
-  snprintf(v, sizeof v, "PG11 = %s", sd_detect_pin() ? "high" : "low"); kv(x, y, "card sw   ", v, C_DIM); y += dy;
-  uint8_t id[3] = {0}; if (qspi_ok()) qspi_id(id);
-  snprintf(v, sizeof v, qspi_ok() ? "Micron 64MB %02X %02X %02X" : "not detected", id[0], id[1], id[2]); kv(x, y, "QSPI NOR  ", v, qspi_ok() ? C_ACCENT : C_BAD); y += dy;
-  snprintf(v, sizeof v, "imgdir %s", settings.imgdir); kv(x, y, "settings  ", v, C_TEXT);
-
-  x = 20; y = 284;
-  snprintf(v, sizeof v, "%lu 8N1, %lu dropped", (unsigned long)link_baud(), (unsigned long)link_dropped()); kv(x, y, "USART1 J1 ", v, C_TEXT); y += dy;
-  kv(x, y, "USART3    ", "PC10/11 115200 mirror", C_TEXT); y += dy;
-  kv(x, y, "USB-C     ", usb_status_text(), usb_configured() ? C_ACCENT : C_DIM); y += dy;
-  if (can_up()) snprintf(v, sizeof v, "%lu kbps %s", (unsigned long)can_bitrate(), can_is_silent() ? "listen-only" : "NORMAL");
-  else strcpy(v, "off");
-  kv(x, y, "CAN1      ", v, can_up() ? C_TEXT : C_DIM); y += dy;
-  snprintf(v, sizeof v, "%lu (%lu/s), %lu err", (unsigned long)can_rx_count(), (unsigned long)can_rx_rate(), (unsigned long)can_err_count()); kv(x, y, "CAN frames", v, can_err_count() ? C_WARN : C_DIM); y += dy;
-  kv(x, y, "Bluetooth ", "PA2/PA3 9600 (unused)", C_DIM);
-
-  x = 416; y = 284;
-  snprintf(v, sizeof v, "MAIN:%c  A:%c  B:%c  C:%c", input_down(BTN_MAIN) ? '#' : '.', input_down(BTN_A) ? '#' : '.', input_down(BTN_B) ? '#' : '.', input_down(BTN_C) ? '#' : '.');
-  kv(x, y, "buttons   ", v, C_TEXT); y += dy;
-  kv(x, y, "touch     ", touch_present() ? "Sitronix 0x55 alive" : "controller silent", touch_present() ? C_ACCENT : C_DIM); y += dy;
-  kv(x, y, "RTC       ", rtc_valid() ? "set (LSE, coin cell)" : "not set (ESC _ k...)", rtc_valid() ? C_ACCENT : C_WARN); y += dy;
-  snprintf(v, sizeof v, "%u s -> %u%%", settings.dim_secs, settings.dim_pct); kv(x, y, "idle dim  ", v, C_DIM); y += dy;
-  kv(x, y, "MAIN btn  ", "next page / hold: act", C_DIM); y += dy;
-  kv(x, y, "host      ", "ESC _ ? ESC \\ = help", C_DIM);
+int ui_set_theme(int idx) {
+  if (idx < 0 || idx >= THEME_COUNT) return -1;
+  settings.theme = (uint8_t)idx; theme_apply(idx); page_dirty = 1;
+  return idx;
 }
+int ui_set_layout(int tiles) {
+  if (tiles != 4 && tiles != 6) return -1;
+  settings.layout = (uint8_t)tiles; if (page == PAGE_DASH) page_dirty = 1;
+  return tiles;
+}
+int ui_set_tile(int slot, int type) {
+  if (slot < 0 || slot > 5 || type < 0 || type >= TILE_COUNT) return -1;
+  settings.tiles[slot] = (uint8_t)type; if (page == PAGE_DASH) page_dirty = 1;
+  return type;
+}
+static void tiles_refresh(int type) { if (page != PAGE_DASH) return; for (int i = 0; i < ntiles(); i++) if (settings.tiles[i] == type) tile_draw(i, 1); }   // full: the tile may change shape (waiting text -> dial)
+int ui_host_value(int n, float value, float max, const char *label, const char *unit) {
+  if (n < 0 || n > 3) return -1;
+  hostv_t *hv = &hostv[n]; hv->value = value; hv->max = max > 0 ? max : 100; hv->set = 1;
+  if (label && *label) { strncpy(hv->label, label, sizeof hv->label - 1); hv->label[sizeof hv->label - 1] = 0; }
+  if (unit) { strncpy(hv->unit, unit, sizeof hv->unit - 1); hv->unit[sizeof hv->unit - 1] = 0; }
+  tiles_refresh(TILE_HOST1 + n);
+  return n;
+}
+void ui_note(const char *text) {
+  size_t k = 0;                                                     // control characters (a host's CR/LF) are dropped, '|' kept as the line break
+  for (const char *p = text ? text : ""; *p && k < sizeof note_text - 1; p++) if ((uint8_t)*p >= 32) note_text[k++] = *p;
+  note_text[k] = 0;
+  tiles_refresh(TILE_NOTE);
+}
+void ui_host_clear(int n) { if (n < 0 || n > 3) return; memset(&hostv[n], 0, sizeof hostv[n]); tiles_refresh(TILE_HOST1 + n); }
+const char *ui_note_text(void) { return note_text; }
 
 // ---------------------------------------------------------------- clock
 static void clock_update(int full) {
@@ -174,9 +323,9 @@ static void about_draw(void) {
     "  C<kbps> CAN listen  Cn<kbps> normal  Cs stats  Cx <id> <hex..>",
     "  Dc <rgb>  Dr x y w h <rgb>  Dt x y s <rgb> text  (canvas page)",
     "  M usb drive mode  Mc usb serial  I raw image  T1-5 patterns  e",
-    "",
-    "BUTTONS: MAIN short = next page, hold = page action",
-    "         A / B = previous / next item, C = page action",
+    "  ot<theme> ol<4|6> os<slot> <tile> ov<n> <val> on<note> oc<slot>",
+    "BUTTONS: MAIN short = next page, hold = page action / save",
+    "         A / B = previous / next item, C = page action / theme",
     "",
     "Built with Claude Code for BiMO. Firmware " FW_VERSION ", " __DATE__,
   };
@@ -222,6 +371,7 @@ void ui_toast(const char *msg) { strncpy(toast, msg, sizeof toast - 1); toast[si
 
 void ui_init(void) {
   last_activity = HAL_GetTick();
+  theme_apply(settings.theme < THEME_COUNT ? settings.theme : THEME_DECK);
   ui_set_page(settings.page < PAGE_COUNT ? settings.page : PAGE_DASH);
 }
 
@@ -248,7 +398,12 @@ void ui_button(const btn_event_t *e) {
   // long press on MAIN, or any press of C: the page action
   if ((e->btn == BTN_MAIN && e->ev == EV_LONG) || (e->btn == BTN_C && e->ev == EV_PRESS)) {
     switch (page) {
-      case PAGE_DASH: settings.page = (uint8_t)page; ui_toast(settings_save() == 0 ? "settings saved to QSPI" : "settings save FAILED"); break;
+      case PAGE_DASH:
+        if (e->btn == BTN_C) {   // C steps through the themes; hold MAIN to keep one
+          char m[48]; ui_set_theme((settings.theme + 1) % THEME_COUNT);
+          snprintf(m, sizeof m, "theme: %s  (hold MAIN to save)", theme_name(settings.theme)); ui_toast(m);
+        } else { settings.page = (uint8_t)page; ui_toast(settings_save() == 0 ? "settings saved to QSPI" : "settings save FAILED"); }
+        break;
       case PAGE_TERM: console_clear(); break;
       case PAGE_IMAGES: ui_images_step(1); break;
       case PAGE_CLOCK: settings.clock_24h = !settings.clock_24h; clock_update(1); draw_bar(); break;

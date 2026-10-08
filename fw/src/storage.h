@@ -53,6 +53,11 @@ typedef struct {
   uint8_t  clock_24h;
   uint8_t  explore_at_boot;
   char     imgdir[32];
+  // dashboard (settings version 2, 2026-09-24)
+  uint8_t  theme;            // theme.h index; THEME_CUSTOM uses custom[]
+  uint8_t  layout;           // dashboard tiles: 4 (2x2) or 6 (3x2)
+  uint8_t  tiles[6];         // ui.h TILE_* per slot
+  uint32_t custom[11];       // custom palette, theme.h TC_* order, 0xRRGGBB
   uint32_t crc;
 } settings_t;
 extern settings_t settings;
