@@ -13,17 +13,34 @@ import java.net.Socket
  * behave the same. Firmware updates stay USB-only.
  */
 object Display {
-    enum class Route { USB, DECKHUB }
+    // USB cable, the gauge on deckhub (the Pi) over WiFi, the display's own Nano bridge over WiFi, or that same bridge over Bluetooth.
+    enum class Route { USB, DECKHUB, WIFI, BLE }
 
     @Volatile var route = Route.USB
 
-    val isOpen: Boolean get() = if (route == Route.USB) GaugeLink.isOpen else Deckhub.isOpen
+    /** Pictures (mirroring, the second screen, photos, cards) have the bandwidth on every route except Bluetooth. */
+    val pictures: Boolean get() = route != Route.BLE
 
-    fun sendFrame(jpeg: ByteArray): GaugeLink.FrameResult =
-        if (route == Route.USB) GaugeLink.sendFrame(jpeg) else Deckhub.sendFrame(jpeg)
+    val isOpen: Boolean get() = when (route) {
+        Route.USB -> GaugeLink.isOpen
+        Route.DECKHUB -> Deckhub.isOpen
+        Route.WIFI -> NanoWifi.isOpen
+        Route.BLE -> BleLink.isOpen
+    }
 
-    fun command(cmd: String, maxMs: Long = 1500, quietMs: Long = 250): String? =
-        if (route == Route.USB) GaugeLink.command(cmd, maxMs, quietMs) else Deckhub.command(cmd)
+    fun sendFrame(jpeg: ByteArray): GaugeLink.FrameResult = when (route) {
+        Route.USB -> GaugeLink.sendFrame(jpeg)
+        Route.DECKHUB -> Deckhub.sendFrame(jpeg)
+        Route.WIFI -> NanoWifi.sendFrame(jpeg)
+        Route.BLE -> BleLink.sendFrame(jpeg)
+    }
+
+    fun command(cmd: String, maxMs: Long = 1500, quietMs: Long = 250): String? = when (route) {
+        Route.USB -> GaugeLink.command(cmd, maxMs, quietMs)
+        Route.DECKHUB -> Deckhub.command(cmd)
+        Route.WIFI -> NanoWifi.command(cmd, maxMs, quietMs)
+        Route.BLE -> BleLink.command(cmd, maxMs, quietMs)
+    }
 }
 
 /**

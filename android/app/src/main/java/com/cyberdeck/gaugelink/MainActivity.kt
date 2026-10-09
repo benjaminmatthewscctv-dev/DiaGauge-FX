@@ -145,6 +145,7 @@ class MainActivity : ComponentActivity() {
     private val route = mutableStateOf(Display.Route.USB)
     private val deckhubToken = mutableStateOf("")
     private val deckhubHost = mutableStateOf("")
+    private val nanoHost = mutableStateOf("")        // the display's own Nano bridge, for the Display-WiFi route
     private val takingOver = mutableStateOf(false)
     private val notifyOn = mutableStateOf(false)
     private val notifyPermitted = mutableStateOf(false)
@@ -179,6 +180,9 @@ class MainActivity : ComponentActivity() {
     private val photo = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let { sendPhoto(it) } }
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
     private val fwFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { flashFromFile(it) } }
+    private val blePerms = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+        if (grants.values.all { it }) connectBle() else setState("Bluetooth permission is needed to reach the display over the air")
+    }
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -207,7 +211,8 @@ class MainActivity : ComponentActivity() {
         updateUrl.value = Updater.customUrl(this)
         getSharedPreferences("deckhub", 0).let { p ->
             deckhubToken.value = p.getString("token", "") ?: ""; deckhubHost.value = p.getString("host", "") ?: ""
-            route.value = if (p.getString("route", "USB") == "DECKHUB") Display.Route.DECKHUB else Display.Route.USB
+            nanoHost.value = p.getString("nanoHost", "") ?: ""
+            route.value = runCatching { Display.Route.valueOf(p.getString("route", "USB") ?: "USB") }.getOrDefault(Display.Route.USB)
             Display.route = route.value
         }
         fwAuto.value = DisplayFirmware.autoUpdate(this)
@@ -235,6 +240,8 @@ class MainActivity : ComponentActivity() {
         if (isFinishing && !MirrorService.running && !SecondScreenService.running && !NotifyForwarder.enabled(this) && !fwBusy.value) GaugeLink.close()
         // the same for deckhub: nothing left streaming, so the Pi's desktop gets the gauge back (off the main thread: it is a socket write)
         if (isFinishing && Deckhub.isOpen && !MirrorService.running && !SecondScreenService.running) Thread { Deckhub.release() }.start()
+        // the display's own bridge: let go unless something is still streaming through it
+        if (isFinishing && !MirrorService.running && !SecondScreenService.running) Thread { NanoWifi.close(); BleLink.close() }.start()
         super.onDestroy()
     }
 
@@ -251,7 +258,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connect() {
-        if (route.value == Display.Route.DECKHUB) return            // deckhub is taken over on purpose, with its own button
+        if (route.value != Display.Route.USB) return                // every other route has its own Connect button
         if (GaugeLink.isOpen) { connected.value = true; return }
         if (connecting) return                                  // onCreate and onResume both land here on launch
         val dev = GaugeLink.find(usb)
@@ -299,6 +306,7 @@ class MainActivity : ComponentActivity() {
     // ---------------------------------------------------------------- pictures
 
     private fun sendBitmap(label: String, make: () -> Bitmap) {
+        if (!Display.pictures) { note("Pictures need the USB or WiFi route - Bluetooth carries commands only"); return }
         if (busyWithScreen) { note("Stop mirroring / the second screen first - it would cover this straight away"); return }
         lifecycleScope.launch(Dispatchers.IO) {
             val frame = Frames.compose(make(), mode = scale.value)
@@ -337,6 +345,7 @@ class MainActivity : ComponentActivity() {
 
     private fun askToMirror() {
         if (!connected.value) { note("Connect the display first"); return }
+        if (!Display.pictures) { note("Mirroring needs the USB or WiFi route - Bluetooth carries commands only"); return }
         stopSecond()
         askNotifications()
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -367,6 +376,7 @@ class MainActivity : ComponentActivity() {
 
     private fun startSecond() {
         if (!connected.value) { note("Connect the display first"); return }
+        if (!Display.pictures) { note("The second screen needs the USB or WiFi route - Bluetooth carries commands only"); return }
         stopMirror()
         askNotifications()
         val i = Intent(this, SecondScreenService::class.java)
@@ -637,39 +647,124 @@ class MainActivity : ComponentActivity() {
             Text(state.value, color = Color.White, fontSize = 15.sp)
         }
         if (vitals.value.isNotEmpty()) Text(vitals.value, color = Dim, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        @OptIn(ExperimentalLayoutApi::class)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Choice("USB cable", route.value == Display.Route.USB, enabled = !busyWithScreen) { setRoute(Display.Route.USB) }
             Choice("Deckhub (WiFi)", route.value == Display.Route.DECKHUB, enabled = !busyWithScreen) { setRoute(Display.Route.DECKHUB) }
+            Choice("Display WiFi", route.value == Display.Route.WIFI, enabled = !busyWithScreen) { setRoute(Display.Route.WIFI) }
+            Choice("Bluetooth", route.value == Display.Route.BLE, enabled = !busyWithScreen) { setRoute(Display.Route.BLE) }
         }
-        if (route.value == Display.Route.USB) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        when (route.value) {
+            Display.Route.USB -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { connect() }, enabled = !connected.value) { Text("Connect") }
                 OutlinedButton(onClick = { refreshVitals() }, enabled = connected.value) { Text("Refresh") }
             }
-        } else {
-            Text("The gauge is normally the Pi's second screen. Take it over to mirror this phone or run the second screen on it; " +
-                 "release it and the Pi's desktop comes back.", color = Dim, fontSize = 13.sp)
-            OutlinedTextField(value = deckhubToken.value, onValueChange = { deckhubToken.value = it.trim() }, label = { Text("Deck token") },
-                              singleLine = true, modifier = Modifier.fillMaxWidth(),
-                              visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-            OutlinedTextField(value = deckhubHost.value, onValueChange = { deckhubHost.value = it.trim() }, label = { Text("Deckhub address (blank = deckhub)") },
-                              singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!connected.value) Button(onClick = { takeOver() }, enabled = !takingOver.value) { Text(if (takingOver.value) "Connecting…" else "Take over the gauge") }
-                else Button(onClick = { releaseGauge() }, colors = ButtonDefaults.buttonColors(containerColor = Bad)) { Text("Release") }
-                OutlinedButton(onClick = { refreshVitals() }, enabled = connected.value) { Text("Refresh") }
+            Display.Route.DECKHUB -> {
+                Text("The gauge is normally the Pi's second screen. Take it over to mirror this phone or run the second screen on it; " +
+                     "release it and the Pi's desktop comes back.", color = Dim, fontSize = 13.sp)
+                TokenField()
+                OutlinedTextField(value = deckhubHost.value, onValueChange = { deckhubHost.value = it.trim() }, label = { Text("Deckhub address (blank = deckhub)") },
+                                  singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!connected.value) Button(onClick = { takeOver() }, enabled = !takingOver.value) { Text(if (takingOver.value) "Connecting…" else "Take over the gauge") }
+                    else Button(onClick = { releaseGauge() }, colors = ButtonDefaults.buttonColors(containerColor = Bad)) { Text("Release") }
+                    OutlinedButton(onClick = { refreshVitals() }, enabled = connected.value) { Text("Refresh") }
+                }
+            }
+            Display.Route.WIFI -> {
+                Text("Straight to the display's own WiFi bridge (the Nano inside it) - no cable, no Pi, so the USB-C port stays free " +
+                     "for the car. Works once the Nano is on this phone's hotspot or the same WiFi.", color = Dim, fontSize = 13.sp)
+                TokenField()
+                OutlinedTextField(value = nanoHost.value, onValueChange = { nanoHost.value = it.trim() }, label = { Text("Bridge address (blank = gauge-link.local)") },
+                                  singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!connected.value) Button(onClick = { connectNanoWifi() }, enabled = !takingOver.value) { Text(if (takingOver.value) "Connecting…" else "Connect") }
+                    else Button(onClick = { disconnectNano() }, colors = ButtonDefaults.buttonColors(containerColor = Bad)) { Text("Disconnect") }
+                    OutlinedButton(onClick = { refreshVitals() }, enabled = connected.value) { Text("Refresh") }
+                }
+            }
+            Display.Route.BLE -> {
+                Text("Over Bluetooth to the display's bridge - frees the USB-C port for the car with no setup. Commands, OBD and live " +
+                     "data only; mirroring and the second screen need the USB or WiFi route.", color = Dim, fontSize = 13.sp)
+                TokenField()
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!connected.value) Button(onClick = { connectBle() }, enabled = !takingOver.value) { Text(if (takingOver.value) "Connecting…" else "Connect") }
+                    else Button(onClick = { disconnectBle() }, colors = ButtonDefaults.buttonColors(containerColor = Bad)) { Text("Disconnect") }
+                    OutlinedButton(onClick = { refreshVitals() }, enabled = connected.value) { Text("Refresh") }
+                }
             }
         }
     }
 
+    // The same deck token gates deckhub, the WiFi bridge and the Bluetooth bridge (it is the Nano's HELLO token).
+    @Composable
+    private fun TokenField() =
+        OutlinedTextField(value = deckhubToken.value, onValueChange = { deckhubToken.value = it.trim() }, label = { Text("Deck token") },
+                          singleLine = true, modifier = Modifier.fillMaxWidth(),
+                          visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+
     private fun setRoute(r: Display.Route) {
         if (r == route.value) return
-        if (route.value == Display.Route.DECKHUB) releaseGauge()
+        when (route.value) {                                   // leave the old route cleanly
+            Display.Route.DECKHUB -> releaseGauge()
+            Display.Route.WIFI -> disconnectNano()
+            Display.Route.BLE -> disconnectBle()
+            else -> {}
+        }
         route.value = r; Display.route = r
         getSharedPreferences("deckhub", 0).edit().putString("route", r.name).apply()
         connected.value = Display.isOpen; vitals.value = ""
-        if (r == Display.Route.USB) connect() else setState("Take over the gauge from deckhub when you want it")
+        when (r) {
+            Display.Route.USB -> connect()
+            Display.Route.DECKHUB -> setState("Take over the gauge from deckhub when you want it")
+            Display.Route.WIFI -> setState("Connect to the display's WiFi bridge when you want it")
+            Display.Route.BLE -> setState("Connect over Bluetooth when you want it")
+        }
+    }
+
+    private fun connectBle() {
+        val need = if (Build.VERSION.SDK_INT >= 31) arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+                   else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        val missing = need.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) { blePerms.launch(missing.toTypedArray()); return }
+        getSharedPreferences("deckhub", 0).edit().putString("token", deckhubToken.value).apply()
+        takingOver.value = true; setState("Finding the display over Bluetooth…")
+        lifecycleScope.launch(Dispatchers.IO) {
+            val err = BleLink.connect(applicationContext, deckhubToken.value)
+            withContext(Dispatchers.Main) {
+                takingOver.value = false
+                if (err != null) { connected.value = false; setState(err); return@withContext }
+                connected.value = true; setState("Connected over Bluetooth"); note("connected over Bluetooth")
+                refreshVitals(); readFirmware()
+            }
+        }
+    }
+
+    private fun disconnectBle() {
+        lifecycleScope.launch(Dispatchers.IO) { BleLink.close() }
+        connected.value = false; vitals.value = ""; setState("Bluetooth disconnected"); note("disconnected Bluetooth")
+    }
+
+    private fun connectNanoWifi() {
+        getSharedPreferences("deckhub", 0).edit().putString("token", deckhubToken.value).putString("nanoHost", nanoHost.value).apply()
+        val hosts = if (nanoHost.value.isNotBlank()) listOf(nanoHost.value) else NanoWifi.DEFAULT_HOSTS
+        takingOver.value = true; setState("Reaching the display over WiFi…")
+        lifecycleScope.launch(Dispatchers.IO) {
+            val err = NanoWifi.connect(hosts, deckhubToken.value)
+            withContext(Dispatchers.Main) {
+                takingOver.value = false
+                if (err != null) { connected.value = false; setState(err); return@withContext }
+                connected.value = true; setState("Connected to the display over WiFi (${NanoWifi.host})"); note("connected over the display's WiFi")
+                refreshVitals(); readFirmware()
+            }
+        }
+    }
+
+    private fun disconnectNano() {
+        stopMirror(); stopSecond()
+        lifecycleScope.launch(Dispatchers.IO) { NanoWifi.close() }
+        connected.value = false; vitals.value = ""; setState("WiFi disconnected"); note("disconnected the display's WiFi")
     }
 
     private fun takeOver() {

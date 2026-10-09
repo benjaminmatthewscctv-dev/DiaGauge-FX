@@ -1,11 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- The phone is the USB host: it powers the display and drives it over the same cable (USB OTG). -->
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
 
     <!-- Web pages on the second screen, and updates from deckhub over Tailscale. -->
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- The Bluetooth route reaches the display through its Nano bridge (Nordic UART Service), so the USB-C port is free for the car.
+         We filter the scan by that service UUID and never use it for location, so no location permission is needed on Android 12+. -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" tools:targetApi="s" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" tools:targetApi="s" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <!-- Pre-12 Android requires a location permission to scan for BLE devices at all. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
     <!-- Installing its own updates. Android still asks once before allowing it. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
