@@ -43,7 +43,14 @@
 #error "build with GPIO pin numbering: esp32:esp32:nano_nora:PinNumbers=byGPIONumber (tools/build_link.sh does)"
 #endif
 
-#define LINK_VERSION "0.2"
+#define LINK_VERSION "0.3"
+// When no known WiFi joins in time, the Nano becomes its own access point so the phone can reach it in the car with no router.
+// The deck token still gates the console; this password only gates joining the AP. Override AP_PASS in arduino_secrets.h to change it.
+#define AP_SSID        "DiaGauge"
+#ifndef AP_PASS
+#define AP_PASS        "diagauge"          // WPA2 needs >= 8 chars
+#endif
+#define AP_FALLBACK_MS 20000               // try known networks this long before standing up our own AP
 #define PIN_RX    9                 // D6 (GPIO9). D5 (GPIO8) was the plan, but that pin was damaged by a solder bridge
 #define PIN_TX    7
 #define PIN_BOOT0 5
@@ -394,14 +401,22 @@ static void bleBegin() {
 static WebServer http(80);
 static WiFiServer consoleSrv(CONSOLE_PORT);
 static WiFiClient tcp;
-static bool servicesUp = false, wifiWanted = true;
-static int joinIdx = -1; static uint32_t joinT = 0, pendSince = 0;
+static bool servicesUp = false, wifiWanted = true, apUp = false;
+static int joinIdx = -1; static uint32_t joinT = 0, pendSince = 0, staStart = 0;
 static uint32_t tcpPendingBaud = 0; static uint8_t outScan[8]; static int outScanN = 0; static int switchMatch = 0;
 
 static void servicesStart() {
   http.begin(); consoleSrv.begin(); consoleSrv.setNoDelay(true);
   if (MDNS.begin("gauge-link")) { MDNS.addService("http", "tcp", 80); MDNS.addService("gaugelink", "tcp", CONSOLE_PORT); }
   servicesUp = true; note("WiFi up: %s  %s  (gauge-link.local)", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
+}
+static void apStart() {                                       // no known network in range: become our own, so the phone can join in the car
+  if (apUp) return;
+  WiFi.mode(WIFI_AP_STA);                                     // keep trying known networks while we serve our own
+  WiFi.softAP(AP_SSID, AP_PASS);
+  apUp = true;
+  note("no known WiFi joined; own AP \"%s\" at %s", AP_SSID, WiFi.softAPIP().toString().c_str());
+  if (!servicesUp) servicesStart();
 }
 static void dropTcp(const char *why) {
   if (!tcp) { if (owner == OWN_TCP) owner = OWN_NONE; return; }
@@ -427,17 +442,24 @@ static void wifiPolicy() {
       if (!want) {
         if (whenUsb == 0) { note("USB host has the display: WiFi off"); servicesStop(); WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
         else { note("USB host has the display: WiFi power save"); WiFi.setSleep(WIFI_PS_MAX_MODEM); }
-      } else { note("USB host released the display: WiFi on"); WiFi.setSleep(WIFI_PS_MIN_MODEM); joinIdx = -1; }
+      } else { note("USB host released the display: WiFi on"); WiFi.setSleep(WIFI_PS_MIN_MODEM); joinIdx = -1; staStart = 0; }
     }
   } else pendSince = 0;
   if (!wifiWanted && whenUsb == 0) return;
-  if (WiFi.status() == WL_CONNECTED) { if (!servicesUp) servicesStart(); return; }
-  if (servicesUp) servicesStop();
-  if (joinIdx < 0 || millis() - joinT > 10000) {             // next network in the list, without blocking the bridge
-    for (int i = 0; i < WIFI_COUNT; i++) { joinIdx = (joinIdx + 1) % WIFI_COUNT; if (wifiList[joinIdx][0][0]) break; }
-    if (!wifiList[joinIdx][0][0]) return;
-    WiFi.mode(WIFI_STA); WiFi.setHostname("gauge-link"); WiFi.begin(wifiList[joinIdx][0], wifiList[joinIdx][1]); joinT = millis();
+  if (WiFi.status() == WL_CONNECTED) {                        // a known network: prefer it, drop our own AP if it was up
+    if (apUp) { WiFi.softAPdisconnect(true); apUp = false; note("joined %s; own AP off", WiFi.SSID().c_str()); }   // stay in AP_STA so STA isn't dropped
+    if (!servicesUp) servicesStart();
+    staStart = 0; return;
   }
+  if (!apUp && servicesUp) servicesStop();                   // once the AP is up its services stay; STA-only tears them between tries
+  if (!staStart) staStart = millis();
+  if (joinIdx < 0 || millis() - joinT > 10000) {             // next network in the list, without blocking the bridge
+    for (int i = 0; i < WIFI_COUNT; i++) { joinIdx = (joinIdx + 1) % (WIFI_COUNT > 0 ? WIFI_COUNT : 1); if (WIFI_COUNT && wifiList[joinIdx][0][0]) break; }
+    if (WIFI_COUNT && wifiList[joinIdx][0][0]) {
+      WiFi.mode(apUp ? WIFI_AP_STA : WIFI_STA); WiFi.setHostname("gauge-link"); WiFi.begin(wifiList[joinIdx][0], wifiList[joinIdx][1]); joinT = millis();
+    }
+  }
+  if (!apUp && millis() - staStart > AP_FALLBACK_MS) apStart();   // no known network joined in time: be our own
 }
 
 static void tcpAccept() {
