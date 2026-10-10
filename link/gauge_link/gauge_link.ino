@@ -2,7 +2,7 @@
 //
 //   Nano GND           -> J1-2 GND
 //   Nano D6 (GPIO9)    <- J1-4 display TX            (UART RX; D5 on the first unit was damaged, so D6)
-//   Nano D4 (GPIO7)    -> J1-5 display RX            (UART TX)
+//   Nano D5 (GPIO8)    -> J1-5 display RX            (UART TX; the old solder-bridge damage on D5 was cleared, TX lives here now)
 //   Nano D2 (GPIO5)    -> J1-3 BOOT0                 (1 k in series recommended)
 //   Nano D3 (GPIO6)    -> SW1's NRST pad             (open drain: only ever pulled low)
 //   Nano VIN           <- display 5 V through a Schottky diode (1N5817 / SS14, band towards the Nano)
@@ -51,8 +51,8 @@
 #define AP_PASS        "diagauge"          // WPA2 needs >= 8 chars
 #endif
 #define AP_FALLBACK_MS 20000               // try known networks this long before standing up our own AP
-#define PIN_RX    9                 // D6 (GPIO9). D5 (GPIO8) was the plan, but that pin was damaged by a solder bridge
-#define PIN_TX    7
+#define PIN_RX    9                 // D6 (GPIO9). D5 (GPIO8) was the original plan, but that pin had a solder bridge, so RX stayed on D6
+#define PIN_TX    8                 // D5 (GPIO8). Solder bridge cleared; the TX wire is physically here (was GPIO7/D4 in firmware, mismatched)
 #define PIN_BOOT0 5
 #define PIN_NRST  6
 #define LED_R     46                // RGB LED, active low
