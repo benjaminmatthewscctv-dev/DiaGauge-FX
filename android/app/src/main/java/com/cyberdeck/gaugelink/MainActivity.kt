@@ -359,7 +359,7 @@ class MainActivity : ComponentActivity() {
             .putExtra(MirrorService.EXTRA_ROTATE, rotate.value)
             .putExtra(MirrorService.EXTRA_MODE, scale.value.name)
             .putExtra(MirrorService.EXTRA_FPS, fps.floatValue.toInt())
-            .putExtra(MirrorService.EXTRA_QUALITY, 65)
+            .putExtra(MirrorService.EXTRA_QUALITY, 85)
         ContextCompat.startForegroundService(this, i)
         mirroring.value = true
         note("mirroring started at up to ${fps.floatValue.toInt()} fps")

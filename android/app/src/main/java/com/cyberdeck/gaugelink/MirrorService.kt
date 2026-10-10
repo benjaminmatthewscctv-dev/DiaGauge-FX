@@ -86,7 +86,7 @@ class MirrorService : Service() {
 
         val p = FramePump("mirror").also { it.mode = mode; it.rotate = rotate }
         pump = p
-        p.start(ir, intent.getIntExtra(EXTRA_FPS, 6), intent.getIntExtra(EXTRA_QUALITY, 65), keepPreview = false)
+        p.start(ir, intent.getIntExtra(EXTRA_FPS, 6), intent.getIntExtra(EXTRA_QUALITY, 85), keepPreview = false)
         return START_NOT_STICKY
     }
 
