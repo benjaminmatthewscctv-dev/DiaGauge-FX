@@ -44,7 +44,7 @@ object BleLink {
     private var rxChar: BluetoothGattCharacteristic? = null     // NUS_RX, what we write
     private var mtu = 23
     private val rxQueue = LinkedBlockingQueue<ByteArray>()      // notification payloads, filled by onCharacteristicChanged
-    private val ready = SynchronousQueue<String?>()             // services discovered + notifications on, or an error
+    private val ready = SynchronousQueue<String>()              // "" = services discovered + notifications on; non-empty = an error (null can't go in a SynchronousQueue)
     private val writeDone = SynchronousQueue<Boolean>()         // one write ack, from onCharacteristicWrite
 
     @Volatile var isOpen = false; private set
@@ -67,7 +67,7 @@ object BleLink {
             else { @Suppress("DEPRECATION") run { d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; g.writeDescriptor(d) } }
         }
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-            offer(ready, if (status == BluetoothGatt.GATT_SUCCESS) null else "the Gauge Link bridge wouldn't turn on notifications")
+            offer(ready, if (status == BluetoothGatt.GATT_SUCCESS) "" else "the Gauge Link bridge wouldn't turn on notifications")
         }
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
             offer(writeDone, status == BluetoothGatt.GATT_SUCCESS)
@@ -98,7 +98,7 @@ object BleLink {
         rxQueue.clear(); ready.clear()
         gatt = dev.connectGatt(ctx, false, cb, android.bluetooth.BluetoothDevice.TRANSPORT_LE)
         val setup = ready.poll(12, TimeUnit.SECONDS) ?: run { closeLocked(); return "the display's Bluetooth didn't finish connecting" }
-        if (setup != null) { closeLocked(); return setup }
+        if (setup.isNotEmpty()) { closeLocked(); return setup }
 
         // The Nano consumes the first line as the gate; a bad token draws "!token" and a hang-up, a good one just starts bridging.
         rxQueue.clear()
