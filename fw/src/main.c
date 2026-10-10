@@ -9,6 +9,7 @@
 #include "canbus.h"
 #include "obd.h"
 #include "uds.h"
+#include "kwp.h"
 #include "input.h"
 #include "ui.h"
 #include "usb_device.h"
@@ -264,6 +265,7 @@ static void help(void) {
       "  Cl live car data (Cl0 off; Cl 0C 0D.. picks PIDs)  Cv values  Cq supported PIDs  Ci VIN  Cg<name> log to card (Cg0)\r\n"
       "  Cp<pid> one PID   Cd / Cd7 / Cda stored / pending / permanent codes   Cc! clear codes   Ce1 29-bit addressing\r\n"
       "  Cu UDS to one module: s scan  e <req> select  n3 session  r<DID> read  c codes  k! clear  x raw  d DID scan  p profile  a all-module codes\r\n"
+      "  Ck KWP2000 (2008 Chrysler, after Cue select): i identify  e<id> ECU-id  r<lid> read local data  s<sub> session\r\n"
       "  Ca detect the bus on the wired pins (listen-only): bitrate, frames/s, ids heard -> CAN-C 6/14 or CAN-IHS 3/11\r\n"
       "  Dc <rgb>  Dr x y w h <rgb>  Do x y w h <rgb>  Dl x1 y1 x2 y2 <rgb>  Dt x y scale <rgb> text  Db x y w h pct <rgb>\r\n"
       "  M usb mass-storage   Mc usb serial   Mb boot as drive on/off   I raw 800x480 BGR image   T1-5 patterns\r\n"
@@ -584,6 +586,34 @@ static void apc_handler(const char *cmd) {
         } break;
         default:
           say("Cu: s scan [from to]   e <req> [resp] select   t tester-present   n<sess> session   r<DID> read   c [mask] codes   k! clear   x <hex..> raw   d <from> [to] DID scan   p[file] profile   a all-module codes\r\n");
+      }
+    } else if (*a == 'k') {   // Ck...: KWP2000 to the selected module (2008-era Chrysler, which predates UDS). Read-only.
+      const char *b = a + 1; char sub = *b ? *b : '?'; const char *arg = skipsp(b + 1);
+      uint8_t rs[200];
+      switch (sub) {
+        case 'i': {   // Cki: identify the selected module - part number (1A 87) and VIN (1A 90)
+          char part[40], vin[24]; kwp_identify(part, sizeof part, vin, sizeof vin);
+          snprintf(line, sizeof line, "part=%s VIN=%s\r\n", part[0] ? part : "(no reply)", vin[0] ? vin : "-"); say(line);
+        } break;
+        case 'e': {   // Cke<id>: ReadEcuIdentification 1A <id> - ascii then hex (ids 80 full, 87 part#, 90 VIN, 96 sw)
+          uint8_t id = (uint8_t)strtoul(arg, 0, 16); int r = kwp_read_ecu_id(id, rs, sizeof rs);
+          if (r < 0) snprintf(line, sizeof line, "1A %02X: %s\r\n", id, r == -4 ? uds_nrc_text(uds_last_nrc()) : r == -3 ? "no reply" : "CAN not ready");
+          else { char txt[90]; kwp_ascii(rs + 2, r - 2, txt, sizeof txt); snprintf(line, sizeof line, "1A %02X [%d] \"%s\"\r\n", id, r, txt); }
+          say(line);
+          if (r > 2) { int p = snprintf(line, sizeof line, "  "); for (int i = 0; i < r && p < (int)sizeof line - 4; i++) p += snprintf(line + p, sizeof line - p, "%02X ", rs[i]); snprintf(line + p, sizeof line - p, "\r\n"); say(line); }
+        } break;
+        case 'r': {   // Ckr<lid>: ReadDataByLocalIdentifier 21 <lid> - enhanced live data block, raw bytes
+          uint8_t lid = (uint8_t)strtoul(arg, 0, 16); int r = kwp_read_local(lid, rs, sizeof rs);
+          if (r < 0) snprintf(line, sizeof line, "21 %02X: %s\r\n", lid, r == -4 ? uds_nrc_text(uds_last_nrc()) : r == -3 ? "no reply" : "CAN not ready");
+          else { int p = snprintf(line, sizeof line, "21 %02X [%d]:", lid, r); for (int i = 2; i < r && p < (int)sizeof line - 4; i++) p += snprintf(line + p, sizeof line - p, " %02X", rs[i]); snprintf(line + p, sizeof line - p, "\r\n"); }
+          say(line);
+        } break;
+        case 's': {   // Cks<sub>: StartDiagnosticSession 10 <sub> (Chrysler 85 default-diag, 92 extended)
+          uint8_t s = (uint8_t)strtoul(arg, 0, 16); int r = kwp_session(s);
+          snprintf(line, sizeof line, "session %02X: %s\r\n", s, r == 0 ? "ok" : r == -4 ? uds_nrc_text(uds_last_nrc()) : r == -3 ? "no reply" : "CAN not ready"); say(line);
+        } break;
+        default:
+          say("Ck (KWP2000, 2008 Chrysler): i identify   e<id> ECU-id (80/87/90/96)   r<lid> read local data (21)   s<sub> session (85/92)\r\n");
       }
     } else if (*a == 'p') {   // Cp<hex pid>: one Mode 01 PID, raw data bytes
       uint8_t pid = (uint8_t)strtoul(a + 1, 0, 16), d[8]; int n = obd_pid(pid, d, sizeof d);
