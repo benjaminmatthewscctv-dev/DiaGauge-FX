@@ -23,3 +23,6 @@ int kwp_identify(char *part, size_t pn, char *vin, size_t vn);
 
 // Copy the printable ASCII run out of a response block (for the identification blocks). Returns the length written.
 int kwp_ascii(const uint8_t *d, int n, char *out, size_t on);
+
+// Print a byte block as chunked hex ("  AA BB CC ..." rows of 24) via a say-style callback, so long blocks aren't truncated.
+void kwp_hexdump(const uint8_t *d, int n, void (*say)(const char *));

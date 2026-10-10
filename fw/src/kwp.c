@@ -2,6 +2,7 @@
 // module selection (uds_select) - no separate transport. Read-only: identity, enhanced live data, session control.
 #include "kwp.h"
 #include "uds.h"
+#include <stdio.h>
 #include <string.h>
 
 int kwp_read_ecu_id(uint8_t id, uint8_t *out, int max) {
@@ -26,6 +27,16 @@ int kwp_ascii(const uint8_t *d, int n, char *out, size_t on) {
     if (d[i] >= 0x20 && d[i] < 0x7F) out[k++] = (char)d[i];
   if (on) out[k] = 0;
   return (int)k;
+}
+
+void kwp_hexdump(const uint8_t *d, int n, void (*say)(const char *)) {
+  char line[96];
+  for (int off = 0; off < n; off += 24) {
+    int p = snprintf(line, sizeof line, "  ");
+    for (int i = off; i < off + 24 && i < n; i++) p += snprintf(line + p, sizeof line - p, "%02X ", d[i]);
+    snprintf(line + p, sizeof line - p, "\r\n");
+    say(line);
+  }
 }
 
 int kwp_identify(char *part, size_t pn, char *vin, size_t vn) {

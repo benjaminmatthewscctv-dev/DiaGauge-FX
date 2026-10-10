@@ -597,16 +597,13 @@ static void apc_handler(const char *cmd) {
         } break;
         case 'e': {   // Cke<id>: ReadEcuIdentification 1A <id> - ascii then hex (ids 80 full, 87 part#, 90 VIN, 96 sw)
           uint8_t id = (uint8_t)strtoul(arg, 0, 16); int r = kwp_read_ecu_id(id, rs, sizeof rs);
-          if (r < 0) snprintf(line, sizeof line, "1A %02X: %s\r\n", id, r == -4 ? uds_nrc_text(uds_last_nrc()) : r == -3 ? "no reply" : "CAN not ready");
-          else { char txt[90]; kwp_ascii(rs + 2, r - 2, txt, sizeof txt); snprintf(line, sizeof line, "1A %02X [%d] \"%s\"\r\n", id, r, txt); }
-          say(line);
-          if (r > 2) { int p = snprintf(line, sizeof line, "  "); for (int i = 0; i < r && p < (int)sizeof line - 4; i++) p += snprintf(line + p, sizeof line - p, "%02X ", rs[i]); snprintf(line + p, sizeof line - p, "\r\n"); say(line); }
+          if (r < 0) { snprintf(line, sizeof line, "1A %02X: %s\r\n", id, r == -4 ? uds_nrc_text(uds_last_nrc()) : r == -3 ? "no reply" : "CAN not ready"); say(line); }
+          else { char txt[90]; kwp_ascii(rs + 2, r - 2, txt, sizeof txt); snprintf(line, sizeof line, "1A %02X [%d] \"%s\"\r\n", id, r, txt); say(line); kwp_hexdump(rs, r, say); }
         } break;
-        case 'r': {   // Ckr<lid>: ReadDataByLocalIdentifier 21 <lid> - enhanced live data block, raw bytes
+        case 'r': {   // Ckr<lid>: ReadDataByLocalIdentifier 21 <lid> - enhanced live data block, raw bytes (chunked so full blocks print)
           uint8_t lid = (uint8_t)strtoul(arg, 0, 16); int r = kwp_read_local(lid, rs, sizeof rs);
-          if (r < 0) snprintf(line, sizeof line, "21 %02X: %s\r\n", lid, r == -4 ? uds_nrc_text(uds_last_nrc()) : r == -3 ? "no reply" : "CAN not ready");
-          else { int p = snprintf(line, sizeof line, "21 %02X [%d]:", lid, r); for (int i = 2; i < r && p < (int)sizeof line - 4; i++) p += snprintf(line + p, sizeof line - p, " %02X", rs[i]); snprintf(line + p, sizeof line - p, "\r\n"); }
-          say(line);
+          if (r < 0) { snprintf(line, sizeof line, "21 %02X: %s\r\n", lid, r == -4 ? uds_nrc_text(uds_last_nrc()) : r == -3 ? "no reply" : "CAN not ready"); say(line); }
+          else { snprintf(line, sizeof line, "21 %02X [%d]:\r\n", lid, r); say(line); kwp_hexdump(rs, r, say); }
         } break;
         case 's': {   // Cks<sub>: StartDiagnosticSession 10 <sub> (Chrysler 85 default-diag, 92 extended)
           uint8_t s = (uint8_t)strtoul(arg, 0, 16); int r = kwp_session(s);
