@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GDiag</title>
+<style>
+  :root{--bg:#0a0e14;--card:#131a24;--card2:#1b2430;--line:#263142;--txt:#e8eef4;--dim:#8a97a8;--accent:#3cc8be;--warn:#f2a623;--bad:#e24b4a;--ok:#5dcaa5}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif}
+  header{display:flex;align-items:center;gap:12px;padding:12px 16px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+  header h1{font-size:17px;margin:0;font-weight:600;letter-spacing:.5px}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--bad);flex:none}
+  .dot.on{background:var(--accent)}
+  .wrap{max-width:860px;margin:0 auto;padding:16px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+  .card h2{font-size:14px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);margin:0 0 12px}
+  input,button,select{font:inherit;border-radius:8px;border:1px solid var(--line);background:var(--card2);color:var(--txt);padding:9px 12px}
+  input{width:100%}
+  button{cursor:pointer;background:var(--accent);color:#04201e;border:none;font-weight:600}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--txt);font-weight:400}
+  button:disabled{opacity:.4;cursor:default}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .tabs{display:flex;gap:6px;margin-bottom:16px;flex-wrap:wrap}
+  .tabs button{background:var(--card);border:1px solid var(--line);color:var(--dim);font-weight:400}
+  .tabs button.sel{background:var(--accent);color:#04201e;font-weight:600;border-color:var(--accent)}
+  .code{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;margin-bottom:8px;cursor:pointer;background:var(--card2)}
+  .code:hover{border-color:var(--accent)}
+  .code .c{font-family:ui-monospace,monospace;font-weight:600;color:var(--accent)}
+  .code .t{color:var(--dim);font-size:13px;text-align:right;flex:1}
+  .badge{font-size:11px;padding:2px 7px;border-radius:20px;background:#0f3d39;color:var(--accent)}
+  .sev-severe{color:var(--bad)} .sev-moderate{color:var(--warn)} .sev-minor{color:var(--accent)}
+  ul{margin:6px 0;padding-left:20px} li{margin:3px 0}
+  .muted{color:var(--dim);font-size:13px}
+  pre{background:#060a10;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;font-size:13px;white-space:pre-wrap}
+  .test{border:1px solid var(--line);border-radius:8px;padding:10px;margin:6px 0;background:var(--card2)}
+  .test .gate{font-size:12px;color:var(--warn)}
+  .hide{display:none}
+  .gauge{display:inline-block;min-width:110px;text-align:center;background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px;margin:4px}
+  .gauge b{display:block;font-size:22px} .gauge span{color:var(--dim);font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <h1>GDiag</h1>
+  <span class="muted" id="hstat" style="margin-left:auto"></span>
+</header>
+<div class="wrap">
+  <div class="card">
+    <h2>Connection</h2>
+    <div class="row">
+      <input id="target" placeholder="usb:COM17  |  relay:100.127.19.14:47820  |  wifi:gauge-link.local:47820" style="flex:1;min-width:240px">
+      <button id="btnConn">Connect</button>
+      <button class="ghost" id="btnDisc">Disconnect</button>
+    </div>
+    <div class="muted" id="connErr" style="margin-top:8px"></div>
+  </div>
+
+  <div class="tabs" id="tabs">
+    <button data-t="codes" class="sel">Read codes</button>
+    <button data-t="search">Search codes</button>
+    <button data-t="live">Live data</button>
+    <button data-t="console">Console</button>
+  </div>
+
+  <div id="pane-codes" class="pane card">
+    <h2>Vehicle trouble codes</h2>
+    <button id="btnRead">Read from car</button>
+    <div id="codesOut" style="margin-top:12px"></div>
+  </div>
+
+  <div id="pane-search" class="pane card hide">
+    <h2>Look up a code</h2>
+    <div class="row"><input id="q" placeholder="P2017, or words like 'misfire'"><button id="btnSearch">Search</button></div>
+    <div id="searchOut" style="margin-top:12px"></div>
+  </div>
+
+  <div id="pane-live" class="pane card hide">
+    <h2>Live data</h2>
+    <button id="btnLive">Read live</button>
+    <div id="liveOut" style="margin-top:12px"></div>
+  </div>
+
+  <div id="pane-console" class="pane card hide">
+    <h2>Command console</h2>
+    <div class="row"><input id="cmd" placeholder="e.g. Cp0C, Cki, Cke 87"><button id="btnCmd">Run</button></div>
+    <pre id="consoleOut" style="margin-top:12px">Raw APC commands to the display. Read-only unless you know what you're sending.</pre>
+  </div>
+
+  <div id="detail" class="card hide"></div>
+</div>
+<script>
+const $=s=>document.querySelector(s), api=(u,o)=>fetch(u,o).then(r=>r.json());
+let connected=false;
+
+function setStatus(s){
+  connected=s.open; $("#dot").classList.toggle("on",s.open);
+  $("#hstat").textContent = s.open ? ("connected · "+s.target) : "not connected";
+  $("#connErr").textContent = s.err||"";
+}
+async function refresh(){ setStatus(await api("/api/status")); }
+
+$("#btnConn").onclick=async()=>{ setStatus(await api("/api/connect",{method:"POST",headers:{'Content-Type':'application/json'},body:JSON.stringify({target:$("#target").value})})); };
+$("#btnDisc").onclick=async()=>{ await api("/api/disconnect",{method:"POST"}); refresh(); };
+
+$("#tabs").onclick=e=>{ const t=e.target.dataset.t; if(!t)return;
+  [...$("#tabs").children].forEach(b=>b.classList.toggle("sel",b.dataset.t===t));
+  document.querySelectorAll(".pane").forEach(p=>p.classList.add("hide"));
+  $("#pane-"+t).classList.remove("hide"); $("#detail").classList.add("hide");
+};
+
+function codeRow(c){ return `<div class="code" onclick="showCode('${c.code}')"><span class="c">${c.code}</span><span class="t">${c.title||''}</span>${c.curated?'<span class="badge">guide</span>':''}</div>`; }
+
+$("#btnRead").onclick=async()=>{
+  if(!connected){$("#codesOut").innerHTML='<span class="muted">Connect first.</span>';return;}
+  $("#codesOut").innerHTML='<span class="muted">Reading the car…</span>';
+  const d=await api("/api/codes");
+  if(d.err){$("#codesOut").innerHTML='<span class="muted">'+d.err+'</span>';return;}
+  const sec=(name,arr)=>`<div style="margin-bottom:10px"><div class="muted" style="margin-bottom:4px">${name} (${arr.length})</div>${arr.length?arr.map(codeRow).join(''):'<span class="muted">none</span>'}</div>`;
+  $("#codesOut").innerHTML=sec("Stored",d.stored)+sec("Pending",d.pending)+sec("Permanent",d.permanent);
+};
+
+$("#btnSearch").onclick=doSearch; $("#q").onkeydown=e=>{if(e.key==='Enter')doSearch();};
+async function doSearch(){ const q=$("#q").value.trim(); if(!q)return;
+  $("#searchOut").innerHTML='<span class="muted">Searching…</span>';
+  const d=await api("/api/search?q="+encodeURIComponent(q));
+  $("#searchOut").innerHTML = d.results.length? d.results.map(codeRow).join('') : '<span class="muted">No matches.</span>';
+}
+
+window.showCode=async(code)=>{
+  const el=$("#detail"); el.classList.remove("hide"); el.innerHTML='<span class="muted">Loading '+code+'…</span>';
+  el.scrollIntoView({behavior:'smooth'});
+  const d=await api("/api/code?code="+code);
+  let h=`<h2>${d.code} <span class="muted" style="text-transform:none;letter-spacing:0">· ${d.source}</span></h2>`;
+  h+=`<div style="font-size:17px;margin-bottom:6px">${d.title||''}</div>`;
+  if(d.system) h+=`<div class="muted">${d.system}${d.severity?' · <span class="sev-'+d.severity+'">'+d.severity+'</span>':''}</div>`;
+  if(d.drivability) h+=`<p>${d.drivability}</p>`;
+  if(d.causes) h+=`<div class="muted" style="margin-top:8px">Likely causes</div><ul>${d.causes.map(c=>'<li>'+c+'</li>').join('')}</ul>`;
+  if(d.repair) h+=`<div class="muted" style="margin-top:8px">Repair steps</div><ul>${d.repair.map(c=>'<li>'+c+'</li>').join('')}</ul>`;
+  if(d.tests&&d.tests.length){ h+=`<div class="muted" style="margin-top:8px">Tests</div>`;
+    d.tests.forEach(t=>{ const gated=/security|stationary/.test(t.requires||'');
+      h+=`<div class="test"><div class="row" style="justify-content:space-between"><b>${t.name}</b>`+
+         (gated?`<button class="ghost" disabled>Locked</button>`:`<button class="ghost" onclick="runTest('${(t.command||'').replace(/'/g,"")}')">Run</button>`)+`</div>`+
+         `<div class="muted">${t.note||''}</div>`+ (t.requires&&t.requires!=='none'?`<div class="gate">⚠ needs: ${t.requires}</div>`:'')+`</div>`;
+    });
+  }
+  if(d.notes) h+=`<p class="muted">${d.notes}</p>`;
+  if(d.source==='generic') h+=`<p class="muted">No curated guide yet – connect to the deck AI for generated guidance, or we add this code to the library.</p>`;
+  el.innerHTML=h;
+};
+window.runTest=async(cmd)=>{ if(!cmd||!connected)return; const r=await api("/api/cmd",{method:"POST",headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd})}); alert(cmd+"\n\n"+(r.reply||'(no reply)')); };
+
+$("#btnLive").onclick=async()=>{
+  if(!connected){$("#liveOut").innerHTML='<span class="muted">Connect first.</span>';return;}
+  $("#liveOut").innerHTML='<span class="muted">Reading…</span>';
+  const d=await api("/api/live");
+  if(d.err){$("#liveOut").innerHTML='<span class="muted">'+d.err+'</span>';return;}
+  const g={}; (d.raw||'').replace(/(\w+)=([\-0-9.]+)/g,(m,k,v)=>{g[k]=v;});
+  const show=[["rpm","RPM","rpm"],["spd","Speed","km/h"],["cool","Coolant","°C"],["thr","Throttle","%"],["load","Load","%"],["volt","Battery","V"]];
+  $("#liveOut").innerHTML = show.filter(s=>g[s[0]]!==undefined&&g[s[0]]!=='-').map(s=>`<div class="gauge"><b>${g[s[0]]}</b><span>${s[1]} ${s[2]}</span></div>`).join('') || '<pre>'+(d.raw||'')+'</pre>';
+};
+
+$("#btnCmd").onclick=runCmd; $("#cmd").onkeydown=e=>{if(e.key==='Enter')runCmd();};
+async function runCmd(){ const c=$("#cmd").value.trim(); if(!c||!connected)return;
+  const r=await api("/api/cmd",{method:"POST",headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:c})});
+  $("#consoleOut").textContent = "> "+c+"\n"+(r.reply||'(no reply)')+"\n\n"+$("#consoleOut").textContent;
+}
+refresh(); setInterval(refresh,5000);
+</script>
+</body>
+</html>

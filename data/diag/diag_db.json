@@ -1,0 +1,86 @@
+{
+  "_schema": "Curated diagnostic knowledge base. Keyed by DTC. Merged with the generic dtc_english.csv at load; AI fills gaps (hybrid). Each test lists the console command(s); kwp-io / kwp-routine tests require the Phase 3 control layer (security access) and run behind safety gates.",
+  "_version": 1,
+  "codes": {
+    "P2017": {
+      "title": "Intake Manifold Runner Position Sensor/Switch Circuit High (Bank 1)",
+      "system": "Engine – intake manifold tuning",
+      "severity": "moderate",
+      "drivability": "Usually a check-engine light with little or no drivability change; can cause a slight loss of low-end or top-end power since the intake runner tuning isn't switching.",
+      "causes": [
+        "Short-runner valve (SRV) / intake manifold tuning valve actuator failed",
+        "Open or short in the SRV actuator wiring or a corroded/backed-out connector pin",
+        "SRV linkage or valve mechanically stuck",
+        "PCM driver fault (rare)"
+      ],
+      "repair": [
+        "Locate the short-runner valve actuator on the intake manifold (2.4L World Engine).",
+        "Unplug its connector; check for bent/pushed-out pins, corrosion, and a secure latch.",
+        "Key on, engine off: back-probe the connector for the PCM's reference/control voltage; compare to the service value.",
+        "Ohm the actuator and the two wires back toward the PCM for opens/shorts.",
+        "Run the actuator test below and watch the valve arm move; if it doesn't move with good wiring, replace the SRV actuator.",
+        "Clear the code and re-drive; P2017 returning pending points back at the actuator or its circuit."
+      ],
+      "tests": [
+        {
+          "name": "Read SRV position / status",
+          "type": "kwp-read",
+          "command": "Cke 87",
+          "requires": "none",
+          "note": "Placeholder – the exact local identifier for the SRV position is part of the live-data mapping still in progress. Read-only."
+        },
+        {
+          "name": "Cycle the short-runner valve",
+          "type": "kwp-io",
+          "command": "(SRV IO-control – to be mapped)",
+          "requires": "security:1,stationary",
+          "note": "Commands the PCM to open/close the SRV so you can watch the arm move. Needs security access (Phase 3) and the car stationary; each actuation is confirmed."
+        }
+      ],
+      "notes": "2008 Chrysler 2.4L World Engine. Module is the PCM at 7E0/7E8 (KWP2000, part 05187254AD). Known to recur when the actuator itself is failing rather than just wiring."
+    },
+    "P0300": {
+      "title": "Random/Multiple Cylinder Misfire Detected",
+      "system": "Engine – ignition/fuel",
+      "severity": "severe",
+      "drivability": "Rough idle, stumble, possible flashing CEL (flashing = active misfire damaging the catalyst – stop driving).",
+      "causes": ["Worn spark plugs or coils", "Vacuum leak", "Low fuel pressure / clogged injectors", "Low compression", "EGR stuck open"],
+      "repair": [
+        "Pull the per-cylinder misfire counters (live data) to see if it's truly random or chasing one cylinder.",
+        "Inspect plugs and coils; swap a coil to a different cylinder and see if the misfire follows.",
+        "Check for vacuum leaks and fuel trims (high positive LTFT = lean / vacuum leak).",
+        "Check fuel pressure and compression if it persists."
+      ],
+      "tests": [{"name": "Live misfire counters", "type": "kwp-read", "command": "(misfire LID – to be mapped)", "requires": "none", "note": "Read-only live data."}],
+      "notes": ""
+    },
+    "P0171": {
+      "title": "System Too Lean (Bank 1)",
+      "system": "Engine – fuel trim",
+      "severity": "moderate",
+      "drivability": "Possible hesitation, rough idle; long-term fuel trim pushed positive to compensate.",
+      "causes": ["Vacuum/intake leak (unmetered air)", "Weak fuel pump / clogged filter", "Dirty MAF or MAP", "Leaking injector or low fuel pressure", "Exhaust leak upstream of the O2 sensor"],
+      "repair": [
+        "Read short- and long-term fuel trims at idle and at ~2500 rpm.",
+        "If trims are high at idle but normalize off-idle, suspect a vacuum leak (smoke test).",
+        "If high across the board, suspect fuel delivery (pressure, pump, injectors) or a dirty air-flow sensor."
+      ],
+      "tests": [{"name": "Fuel trims (live)", "type": "obd", "command": "Cl 06 07", "requires": "none", "note": "STFT/LTFT bank 1, read-only."}],
+      "notes": ""
+    },
+    "P0128": {
+      "title": "Coolant Thermostat (Coolant Temp Below Regulating Temperature)",
+      "system": "Engine – cooling",
+      "severity": "minor",
+      "drivability": "Engine takes too long to warm up / never reaches temp; worse heater output and fuel economy.",
+      "causes": ["Thermostat stuck open", "Low coolant / air pocket", "Faulty coolant temp sensor"],
+      "repair": [
+        "Watch coolant temp live on a cold start – it should climb steadily to ~90 °C.",
+        "If it plateaus low, the thermostat is stuck open – replace it.",
+        "Verify the ECT sensor reads plausibly vs. a known-good reference."
+      ],
+      "tests": [{"name": "Coolant warm-up (live)", "type": "obd", "command": "Cl 05", "requires": "none", "note": "Watch coolant climb, read-only."}],
+      "notes": ""
+    }
+  }
+}
