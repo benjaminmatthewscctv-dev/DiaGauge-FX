@@ -26,18 +26,23 @@ or raw `Cux`.
 - `1A 9B` → `01 01 01 04 07 12 B1 23 45 67` — version `01 01 01`, then a build/date field `04 07 12` and serial `B1 23 45 67` (tentative).
 - `1A 80` → 191‑byte superset: `[10 binary hdr] 05187254AD <VIN> …` (supplier/date/software fields follow; capture full block to map).
 
-## Enhanced live data (PCM 7E0, 21 01) — DECODE IN PROGRESS
-Captured key‑on/engine‑off; bytes after `61 01`:
-```
-03 20 17 00 00 54 0D 00 01 01 43 63 58 49 80 90 3B 1D 01 5D 63 19 B8 00 2D …  (84 bytes total, truncated by the console line buffer)
-```
-Naming the fields needs **correlation**: capture the full block at known states (engine off, warm idle, revving) and line each byte
-up against the generic OBD values we already read (RPM, coolant, IAT, throttle, load, O2). Do NOT guess byte meanings — confirm each.
+## Enhanced live data (PCM 7E0) — the live block is `21 1E`
+The PCM answers many `21 xx` local IDs. Most are **static** config/calibration, including `21 01/02` (do NOT use them for live
+data). The dynamic engineering block is **`21 1E`** (97 data bytes after the `61 1E` echo). The `21 07–0E` family (26 bytes,
+`02 00 54 XX …`) also moves but is secondary. Method proven 2026-10-11: capture the block with RPM sampled immediately before and
+after, keep only steady‑RPM samples (skew‑free), correlate each byte/16‑bit pair against the OBD value, then confirm live.
 
-**Method to finish this map:**
-1. Firmware: chunk `Ckr` output so the full 84‑byte block prints (the line buffer truncates it today).
-2. Engine running: capture `21 01`/`21 08`/`21 1A` alongside a Mode‑01 snapshot (`Cv`) a few times while varying RPM/throttle.
-3. Match moving bytes to the OBD values; fixed bytes are config/flags. Record as `lid,offset,width,key,name,unit,scale,offset` rows.
+**Confirmed field (data offsets, 0‑based, after the `61 1E` echo):**
+- **`21 1E` [56:57] big‑endian = engine RPM**, in rpm units directly (≈1:1). r=0.998; live‑verified at steady state
+  (2665/2653, 2609/2599, 2515/2483). Transient mismatches are only read‑timing skew.
+
+**Strong candidates still to disambiguate** (they all rose with RPM at wide‑open steady states; separate them by varying
+throttle/temperature independently, not just RPM): single bytes `[32]` (2→140 swing) and `[77]` (57→246) look like load/airflow;
+`[60]` (149→255); binary flags `[31] [39] [50] [52] [76]` flip 0→1 just off idle (an "off‑idle/closed‑loop" status set). Coolant and
+throttle couldn't be separated yet because they barely varied during the RPM sweep.
+
+**Next:** vary coolant (cold→warm) and throttle/load independently and repeat the capture to name those fields; then write the map as
+`lid,offset,width,key,name,unit,scale,offset` rows and wire a decoded live view.
 
 ## Phase 3 — manufacturer controls (NOT yet implemented; each behind safety rails)
 - **0x27 SecurityAccess** (seed/key) — required before any write/actuate. Research the 2008 Chrysler algorithm for these part numbers.
