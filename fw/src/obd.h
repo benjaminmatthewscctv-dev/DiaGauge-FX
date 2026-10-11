@@ -46,6 +46,7 @@ int         obd_identify(char *vin, size_t vn, char *cal, size_t cn);   // 0 = V
 // ---- logging: a CSV row of the polled set per poll cycle, /obd/log/<name>.csv on the card
 int         obd_log_start(const char *name);   // 0 ok, <0 no card / cannot open
 void        obd_log_stop(void);
+void        obd_log_kwp(int on);               // also log the PCM 21 1E enhanced block per row (for offline decode)
 int         obd_logging(void);
 const char *obd_log_name(void);
 

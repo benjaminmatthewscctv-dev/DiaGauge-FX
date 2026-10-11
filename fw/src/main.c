@@ -609,8 +609,14 @@ static void apc_handler(const char *cmd) {
           uint8_t s = (uint8_t)strtoul(arg, 0, 16); int r = kwp_session(s);
           snprintf(line, sizeof line, "session %02X: %s\r\n", s, r == 0 ? "ok" : r == -4 ? uds_nrc_text(uds_last_nrc()) : r == -3 ? "no reply" : "CAN not ready"); say(line);
         } break;
+        case 'g': {   // Ckg<name>: log the OBD poll set + the PCM 21 1E enhanced block to the card each row (Ckg0 stops) - for offline decode
+          if (arg[0] == '0' && !arg[1]) { obd_log_stop(); say("kwp+obd log stopped\r\n"); }
+          else { obd_log_kwp(1); obd_live_set(1); int r = obd_log_start(*arg ? arg : "kwp");
+            snprintf(line, sizeof line, "kwp+obd log: %s%s\r\n", r == 0 ? obd_log_name() : r == -1 ? "no card" : "cannot open",
+                     (can_up() && !can_is_silent()) ? "" : " (CAN must be normal: Cn500)"); say(line); }
+        } break;
         default:
-          say("Ck (KWP2000, 2008 Chrysler): i identify   e<id> ECU-id (80/87/90/96)   r<lid> read local data (21)   s<sub> session (85/92)\r\n");
+          say("Ck (KWP2000, 2008 Chrysler): i identify   e<id> ECU-id (80/87/90/96)   r<lid> read local data (21)   s<sub> session (85/92)   g<name> log 21 1E+OBD to card (g0 stops)\r\n");
       }
     } else if (*a == 'p') {   // Cp<hex pid>: one Mode 01 PID, raw data bytes
       uint8_t pid = (uint8_t)strtoul(a + 1, 0, 16), d[8]; int n = obd_pid(pid, d, sizeof d);

@@ -2,6 +2,8 @@
 #include "canbus.h"
 #include "storage.h"
 #include "board.h"
+#include "kwp.h"
+#include "uds.h"
 #include "fatfs/ff.h"
 #include <string.h>
 #include <stdio.h>
@@ -104,7 +106,10 @@ static unsigned chunk_idx = 0;
 static const uint8_t DEFAULT_SET[] = { 0x0C, 0x0D, 0x05, 0x11, 0x04, 0x0F, 0x10, 0x2F, 0x42 };
 static uint8_t poll_set[MAXPOLL]; static int poll_n = 0;
 
-static FIL  logf; static int logging = 0; static char logname[48]; static uint32_t log_flushed = 0;
+static FIL  logf; static int logging = 0; static int log_kwp = 0; static char logname[48]; static uint32_t log_flushed = 0;
+
+// Also log the PCM's 21 1E enhanced block per row, for offline decoding of the engineering data against the OBD values.
+void obd_log_kwp(int on) { log_kwp = on; if (on) uds_select(0x7E0, 0x7E8); }
 
 static uint16_t keys[MAXDTC];
 static char     codes[MAXDTC][6];
@@ -286,10 +291,15 @@ static int chunks(void) { return multi_ok ? (poll_n + CHUNK - 1) / CHUNK : poll_
 
 static void log_row(void) {
   if (!logging) return;
-  char row[320]; int p = snprintf(row, sizeof row, "%lu", (unsigned long)HAL_GetTick());
+  char row[560]; int p = snprintf(row, sizeof row, "%lu", (unsigned long)HAL_GetTick());
   for (int i = 0; i < poll_n && p < (int)sizeof row - 16; i++) {
     if (pok[poll_set[i]]) { float v = pv[poll_set[i]]; p += snprintf(row + p, sizeof row - p, ",%d.%02d", (int)v, abs((int)(v * 100)) % 100); }
     else p += snprintf(row + p, sizeof row - p, ",");
+  }
+  if (log_kwp) {                                            // append the PCM 21 1E block as hex
+    uint8_t rs[120]; int r = kwp_read_local(0x1E, rs, sizeof rs);
+    p += snprintf(row + p, sizeof row - p, ",");
+    for (int i = 2; i < r && p < (int)sizeof row - 4; i++) p += snprintf(row + p, sizeof row - p, "%02X", rs[i]);
   }
   p += snprintf(row + p, sizeof row - p, "\n");
   UINT w; if (f_write(&logf, row, (UINT)p, &w) != FR_OK) { logging = 0; f_close(&logf); return; }
@@ -370,13 +380,14 @@ int obd_log_start(const char *name) {
   if (f_open(&logf, path, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return -2;
   char hdr[320]; int p = snprintf(hdr, sizeof hdr, "ms");
   for (int i = 0; i < poll_n && p < (int)sizeof hdr - 12; i++) { const pidinfo_t *pi = info(poll_set[i]); p += pi ? snprintf(hdr + p, sizeof hdr - p, ",%s", pi->key) : snprintf(hdr + p, sizeof hdr - p, ",p%02X", poll_set[i]); }
+  if (log_kwp) p += snprintf(hdr + p, sizeof hdr - p, ",kwp1E");
   p += snprintf(hdr + p, sizeof hdr - p, "\n");
   UINT w; f_write(&logf, hdr, (UINT)p, &w); f_sync(&logf);
   strncpy(logname, path, sizeof logname - 1); logname[sizeof logname - 1] = 0;
   logging = 1; log_flushed = HAL_GetTick();
   return 0;
 }
-void obd_log_stop(void) { if (logging) { logging = 0; f_close(&logf); } }
+void obd_log_stop(void) { if (logging) { logging = 0; f_close(&logf); } log_kwp = 0; }
 
 // ---------------------------------------------------------------- Modes 03 / 07 / 0A / 04: trouble codes
 static void name_from_key(uint16_t k, char *out) {   // 2-byte DTC key -> "P0420" (same encoding as tools/extract_obd.py)
